@@ -41,16 +41,32 @@ jobs:
       - uses: actions/checkout@v4
       - name: docker compose 버전
         run: docker compose version
-      - name: render matrix(조합 11 + 거부 4)
+      - name: render matrix(조합 12 + 거부 4, 호출 셸에 적대적 환경변수를 깔고 설치기와 같은 렌더 경로로)
         run: scripts/render-matrix.sh
+
+  cli:
+    name: CLI 모의 실행 회귀 시험
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 상태 판정·gRPC·잠금·비밀값·TLS·설정 검증(도커 없이 모의)
+        run: scripts/test-cli.sh
+
+  keycloak-admin:
+    name: 첫 관리자 계정(실제 Keycloak)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: wb_kc_ensure_admin·wb_bootstrap_target_id
+        run: scripts/test-keycloak-admin.sh
 
   web-image:
     name: web 이미지 렌더 스모크
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: 자리 표시 dist로 빌드
-        run: docker build -t workbase-web:ci images/web
+      - name: 자리 표시 dist로 빌드(베이스 이미지는 versions.lock에서 — Dockerfile에 기본값 없음)
+        run: docker build --build-arg "NGINX_IMAGE=$(scripts/lock-ref.sh nginx-base)" -t workbase-web:ci images/web
       - name: TLS 모드·제품 조합별 nginx -t
         run: |
           mkdir -p tls
