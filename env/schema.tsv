@@ -1,0 +1,71 @@
+# workbase-onprem 설정 스키마 — 이 파일이 설정 키의 정본이다(lib/schema.sh가 읽는다).
+# 열(TAB 구분): 키 | 종류(config=/etc/workbase/workbase.env, secret=/etc/workbase/secrets.env) | 필수(y/n)
+#              | 기본값(config) 또는 생성 규칙(secret: hex32·alnum24·b64-32·fixed:<값>·none=사람이 넣음) | 검증 정규식(ERE, 비면 검사 안 함) | 설명
+# 서비스가 읽는 env 이름은 바꾸지 않는다(소스 리포 compose와 같은 이름) — 이 스키마는 그 위의 설치 층이다.
+WORKBASE_DOMAIN	config	y		^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$	사용자가 브라우저로 여는 호스트명(또는 IP). 예: work.example.com
+WORKBASE_PRODUCTS	config	y		^(wiki|alm|board|agent)(,(wiki|alm|board|agent))*$	설치할 제품(쉼표). wiki=WorkPage alm=WorkTrack board=WorkTalk agent=WorkMate
+TLS_MODE	config	y	provided	^(provided|selfsigned|external|off)$	TLS 종단 방식
+HTTP_PORT	config	y	80	^[0-9]{1,5}$	호스트에 게시할 HTTP 포트
+HTTPS_PORT	config	y	443	^[0-9]{1,5}$	호스트에 게시할 HTTPS 포트
+HSTS	config	n	off	^(on|off)$	TLS 모드에서 Strict-Transport-Security 헤더(켜면 브라우저가 1년간 HTTPS만 쓴다)
+TRUSTED_PROXY_CIDRS	config	n		^([0-9a-fA-F:.]+/[0-9]{1,3})?(,[0-9a-fA-F:.]+/[0-9]{1,3})*$	TLS_MODE=external일 때 앞단 LB 주소 대역(쉼표, 필수)
+ADMIN_ALLOW_CIDRS	config	y	127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16	^[0-9a-fA-F:.]+/[0-9]{1,3}(,[0-9a-fA-F:.]+/[0-9]{1,3})*$	Keycloak 관리 콘솔·Grafana에 접근할 수 있는 주소 대역
+WORKBASE_SUBNET	config	y	172.30.0.0/24	^([0-9]{1,3}\.){3}0/24$	컨테이너 내부망(/24 고정). 사내망과 겹치면 바꾼다
+SEARCH_MODE	config	y	lite	^(lite|opensearch|external)$	통합 검색: lite(위키 내장)·opensearch(전용 엔진)·external(고객 클러스터)
+OPENSEARCH_URI	config	n		^(https?://[^[:space:]]+)?$	SEARCH_MODE=external일 때 고객 OpenSearch 주소(필수)
+MAIL_MODE	config	y	none	^(none|external|relay|full)$	메일: none·external(사내 SMTP)·relay(Postfix 발송 전용)·full(자체 메일 서버)
+MAIL_DOMAIN	config	n			relay/full: 발신 허용 도메인
+MAIL_HOSTNAME	config	n			relay/full: 메일 서버 FQDN(HELO·MX)
+MAIL_RELAY_HOST	config	n			relay: 상위 SMTP host:port(비우면 MX 직접 배달)
+MAIL_RELAY_USERNAME	config	n			relay: 상위 SMTP 계정
+MAIL_SEED_ENABLED	config	n	false	^(true|false)$	org-service 메일 설정 최초 시드 사용 여부
+MAIL_SEED_HOST	config	n			메일 설정 시드: SMTP 호스트(external: 사내 SMTP, relay: mail-relay, full: mail)
+MAIL_SEED_PORT	config	n	587	^[0-9]{1,5}$	메일 설정 시드: SMTP 포트
+MAIL_SEED_USERNAME	config	n			메일 설정 시드: SMTP 계정
+MAIL_SEED_TLS	config	n	STARTTLS	^(NONE|STARTTLS|SSL)$	메일 설정 시드: 암호화
+MAIL_FROM_ADDRESS	config	n			보내는 주소
+MAIL_FROM_NAME	config	n			보내는 이름
+OBSERVABILITY	config	y	on	^(on|off)$	관측 스택(Loki·Prometheus·Alloy·Grafana). 켜면 /grafana/ 가 ADMIN_ALLOW_CIDRS에만 열린다
+DOCS	config	y	off	^(on|off)$	공개 문서 인스턴스(/docs/, 익명 읽기). wiki 필요
+KC_REALM	config	y	workbase	^[a-z][a-z0-9-]{1,30}$	Keycloak realm 이름(최초 설치 때만 반영)
+GOOGLE_CLIENT_ID	config	n			구글 로그인 OAuth 클라이언트 ID(비우면 구글 버튼 없음, 최초 realm 생성 때만)
+PLATFORM_BOOTSTRAP_ADMIN_ID	config	n		^([0-9]+)?$	첫 관리자 auth 사용자 id — workbase admin bootstrap이 채운다
+PLATFORM_GRPC_AUTH_MODE	config	y	monitor	^(monitor|enforce)$	서비스 간 gRPC 토큰 검사(monitor→enforce 단계 배포, workbase grpc가 바꾼다)
+WIKI_REPLICAS	config	y	1	^[1-9]$	wiki-backend 노드 수
+COLLABORATION_REPLICAS	config	y	1	^[1-9]$	collaboration-service 노드 수
+ORG_INVITATION_ALLOWED_DOMAINS	config	n			초대 허용 이메일 도메인(쉼표, 비면 제한 없음)
+ORG_INVITATION_RESOURCE_ADMIN	config	n	false	^(true|false)$	스페이스·프로젝트 ADMIN 초대 허용
+ORG_INVITATION_REQUIRE_VERIFIED_EMAIL	config	n	true	^(true|false)$	초대 수락에 Keycloak 검증 이메일 요구
+ALM_SCM_SYNC	config	n	polling	^(webhook|polling|both)$	WorkTrack Git 연동 방식(폐쇄망 기본 polling)
+ALM_SCM_POLL_INTERVAL	config	n	5m	^[0-9]+[smh]$	Git 폴링 주기
+ALM_WEBHOOK_PUBLIC_URL	config	n		^(https?://[^[:space:]]+)?$	Git 웹훅 페이로드 URL 오리진(비우면 브라우저 오리진)
+BOARD_ANONYMOUS_READ	config	n	false	^(true|false)$	WorkTalk 게시글 익명 읽기
+LOKI_RETENTION_PERIOD	config	n	720h	^[0-9]+h$	로그 보존 기간
+PROMETHEUS_RETENTION	config	n	15d	^[0-9]+[dhw]$	메트릭 보존 기간
+PROMETHEUS_RETENTION_SIZE	config	n	5GB	^[0-9]+(MB|GB)$	메트릭 보존 용량
+WORKBASE_LICENSE_FILE	config	n	/etc/workbase/license.key		라이선스 파일 자리(아직 검사하지 않는다)
+POSTGRES_PASSWORD	secret	y	hex32	^[0-9a-f]{64}$	PostgreSQL 관리 계정(workbase) 비밀번호 — 빈 볼륨 최초 초기화 때만 반영
+REDIS_PASSWORD	secret	y	hex32	^[0-9a-f]{64}$	Valkey(AUTH) 비밀번호 — URL에 들어가므로 hex만
+KC_ADMIN_USERNAME	secret	y	fixed:wbadmin	^[a-z][a-z0-9_-]{3,30}$	Keycloak master 관리자 계정
+KC_ADMIN_PASSWORD	secret	y	alnum24	^[A-Za-z0-9]{24,}$	Keycloak master 관리자 비밀번호(최초 기동 때만)
+KC_ADMIN_CLIENT_SECRET	secret	y	hex32	^[0-9a-f]{64}$	platform-admin 서비스 계정 시크릿(org·auth ↔ Keycloak)
+OIDC_CLIENT_SECRET	secret	y	hex32	^[0-9a-f]{64}$	platform-bff OIDC 클라이언트 시크릿(auth-server ↔ Keycloak)
+MINIO_ROOT_USER	secret	y	fixed:workbase	^[a-z][a-z0-9-]{3,30}$	MinIO 루트 계정
+MINIO_ROOT_PASSWORD	secret	y	hex32	^[0-9a-f]{64}$	MinIO 루트 비밀번호
+GRAFANA_ADMIN_PASSWORD	secret	y	alnum24	^[A-Za-z0-9]{24,}$	Grafana admin 비밀번호(빈 볼륨 최초 기동 때만)
+AUTH_PAT_EXCHANGE_SECRET	secret	y	hex32	^[0-9a-f]{64}$	게이트웨이 → auth /internal/pat/**
+AUTH_AGENT_ADMIN_SECRET	secret	y	hex32	^[0-9a-f]{64}$	agent-service → auth /internal/agents/**·service-tokens
+AUTH_ACCOUNT_SYNC_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	org → auth /internal/users/**(구성원 비활성 전파)
+ORG_IDENTITY_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	auth → org 초대·구성원 보장
+ORG_MAIL_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	wiki·alm → org 메일 허브
+ORG_AGENT_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	agent → org 에이전트 구성원·메일
+AGENT_INTERNAL_SECRET	secret	y	hex32	^[0-9a-f]{64}$	옛 공용 이름(폴백 대상) — 분리 변수와 다른 값
+ORG_INTERNAL_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	옛 공용 이름(폴백 대상) — 분리 변수와 다른 값
+PLATFORM_GRPC_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	서비스 간 gRPC 공용 토큰
+ORG_SETTINGS_ENC_KEY	secret	y	hex32	^[0-9a-f]{64}$	org 메일 SMTP 비밀번호 암호화 키(정확히 64 hex)
+ALM_SETTINGS_ENC_KEY	secret	y	hex32	^[0-9a-f]{64}$	WorkTrack Git 연동 시크릿 암호화 키
+AGENT_CREDENTIAL_MASTER_KEY	secret	y	b64-32	^[A-Za-z0-9+/]{43}=$	WorkMate 저장 LLM 키 암호화 마스터 키 — 잃으면 복호화 불가(백업 필수)
+DOCS_IMPORT_TOKEN	secret	y	hex32	^[0-9a-f]{64}$	공개 문서 임포터 토큰(DOCS=on)
+GOOGLE_CLIENT_SECRET	secret	n	none		구글 로그인 클라이언트 시크릿(사람이 넣는다)
+MAIL_SEED_PASSWORD	secret	n	none		메일 설정 시드 SMTP 비밀번호(사람이 넣는다)
+MAIL_RELAY_PASSWORD	secret	n	none		relay 상위 SMTP 비밀번호(사람이 넣는다)

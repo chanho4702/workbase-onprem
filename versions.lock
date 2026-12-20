@@ -1,0 +1,45 @@
+# workbase-onprem versions.lock — 배포판 하나 = 서로 맞게 검증된 이미지 조합 하나.
+# compose에는 이미지 태그 리터럴이 없다. CLI가 이 파일에서 <KEY>_IMAGE 파생값을 만든다(lib/images.sh).
+schema=1
+release=0.1.0
+min_upgrade_from=0.1.0
+arch=linux/amd64
+#
+# 열(공백 구분):
+#   키 | 출처 | 이미지(또는 URL) | 태그 | digest | 프로필
+#   출처: pull  = 레지스트리에서 받는다
+#         build = 이 리포 images/<키>에서 설치 머신이 빌드한다(자체 이미지 발행 전 — M2에서 pull로 바뀐다)
+#         dist  = web 이미지 빌드 입력(프론트 dist 운반 이미지, 소스 리포 S2)
+#         asset = keycloak 이미지 빌드 입력(로그인 테마 jar, 소스 리포 S5)
+#   digest: sha256:… — M2(오프라인 번들)에서 전부 채운다. 모르면 "-"(태그로 받는다).
+#   태그 TBD: 아직 발행되지 않은 입력 — install이 알리고, 화면 입력이면 --allow-missing-ui 없이는 중단한다.
+#   프로필: core = 항상, 그 밖은 compose profile 이름(쉼표).
+#   소스 이미지 태그는 2026-12 dogfood 운영 스택에서 돌던 커밋(sha-<40자>)이다.
+#
+postgres          pull   docker.io/library/postgres                  16.14                                         sha256:081f1bc7bd5e143dbb6e487b710bbc27712cdcfaced4c071b8e47349aa1b4171  core
+valkey            pull   docker.io/valkey/valkey                     8.1.10-alpine                                 -  core
+minio             pull   docker.io/minio/minio                       RELEASE.2025-07-23T15-54-02Z                  -  core
+mc                pull   docker.io/minio/mc                          RELEASE.2025-07-21T05-28-08Z                  -  core
+eureka            pull   ghcr.io/chanho4702/eureka-server            sha-014ad57c6b04cc65e73b36d555f1bbf5ba2ab612  -  core
+gateway           pull   ghcr.io/chanho4702/gateway-server           sha-9f6c00ad854f655c5cbf16fabcae59b58573e4b6  -  core
+auth              pull   ghcr.io/chanho4702/auth-server              sha-9d34cd3de04c70775268bf187a89a5c160506ad0  -  core
+org               pull   ghcr.io/chanho4702/org-service              sha-c1404ba44fb8351e0c6461676b3fb5fc6cd3cf63  -  core
+board             pull   ghcr.io/chanho4702/backend-server           sha-253a21e6e7410c293f65a2a172ba273c76f7e18b  -  board
+wiki              pull   ghcr.io/chanho4702/wiki-backend             sha-445dc3e5fd8883ca0a65efeaf9dc8b1c9e5cee00  -  wiki,docs
+collab            pull   ghcr.io/chanho4702/collaboration-service    sha-60f6bff5626941a0384c0fd89336394d00dee645  -  wiki
+alm               pull   ghcr.io/chanho4702/alm-backend              sha-82d908eddaae1f0658baa8544ec475a9970c9b16  -  alm
+agent             pull   ghcr.io/chanho4702/agent-service            sha-6cd1c7bd9bd2c7090ee6dabb7a9d5ffde5a91082  -  agent
+search            pull   ghcr.io/chanho4702/search-service           sha-c1404ba44fb8351e0c6461676b3fb5fc6cd3cf63  -  search
+loki              pull   docker.io/grafana/loki                      3.1.1                                         -  obs
+prometheus        pull   docker.io/prom/prometheus                   v3.13.1                                       -  obs
+alloy             pull   docker.io/grafana/alloy                     v1.5.1                                        -  obs
+grafana           pull   docker.io/grafana/grafana                   11.3.1                                        -  obs
+mailrelay         pull   docker.io/boky/postfix                      v4.4.0                                        -  mail-relay
+mail              pull   ghcr.io/docker-mailserver/docker-mailserver 15.1.0                                        -  mail-full
+web               build  ghcr.io/chanho4702/workbase-web             0.1.0-local                                   -  core
+keycloak          build  ghcr.io/chanho4702/workbase-keycloak        0.1.0-local                                   -  core
+opensearch        build  ghcr.io/chanho4702/workbase-opensearch      0.1.0-local                                   -  search-engine
+wiki-front-dist   dist   ghcr.io/chanho4702/wiki-front-dist          TBD                                           -  wiki,docs
+alm-front-dist    dist   ghcr.io/chanho4702/alm-front-dist           TBD                                           -  alm
+myfront-dist      dist   ghcr.io/chanho4702/myfront-dist             TBD                                           -  core
+keycloak-theme    asset  https://github.com/chanho4702/keycloakify-starter/releases/download/TBD/platform-react-keycloak-theme.jar  TBD  -  core
