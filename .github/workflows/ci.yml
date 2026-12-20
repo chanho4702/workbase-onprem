@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shell:
+    name: shellcheck · bash -n
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n / sh -n
+        run: |
+          for f in install.sh bin/workbase lib/*.sh scripts/*.sh; do bash -n "$f"; done
+          sh -n config/postgres/db-init.sh images/web/docker-entrypoint.d/40-workbase-config.sh
+      - name: shellcheck
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 -x -s bash \
+            install.sh bin/workbase lib/*.sh scripts/*.sh
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 -s sh \
+            config/postgres/db-init.sh images/web/docker-entrypoint.d/40-workbase-config.sh
+      - name: 비밀 키가 .env.example에 없는지
+        run: |
+          # schema.tsv의 secret 행 키가 .env.example에 대입으로 나오면 실패.
+          bad=$(awk -F'\t' '$2=="secret"{print $1}' env/schema.tsv | while read -r k; do grep -E "^${k}=" .env.example || true; done)
+          if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
+
+  render:
+    name: compose 렌더 매트릭스
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose 버전
+        run: docker compose version
+      - name: render matrix(조합 11 + 거부 4)
+        run: scripts/render-matrix.sh
+
+  web-image:
+    name: web 이미지 렌더 스모크
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 자리 표시 dist로 빌드
+        run: docker build -t workbase-web:ci images/web
+      - name: TLS 모드·제품 조합별 nginx -t
+        run: |
+          mkdir -p tls
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=work.example.test" \
+            -keyout tls/privkey.pem -out tls/fullchain.pem 2>/dev/null
+          docker network create wbci
+          for mode in provided selfsigned external off; do
+            for products in wiki alm,board wiki,alm,board,agent; do
+              docker run --rm --network wbci -v "$PWD/tls:/etc/workbase/tls:ro" \
+                -e WB_DOMAIN=work.example.test -e WB_TLS_MODE=$mode -e WB_PRODUCTS=$products \
+                -e WB_OPTIONS=obs -e WB_TRUSTED_PROXY_CIDRS=192.0.2.0/24 -e WB_HSTS=on \
+                --entrypoint /docker-entrypoint.d/40-workbase-config.sh workbase-web:ci
+            done
+          done
+          # 거부돼야 하는 입력
+          if docker run --rm --network wbci -e WB_DOMAIN=work.example.test -e WB_TLS_MODE=off -e WB_PRODUCTS= \
+               --entrypoint /docker-entrypoint.d/40-workbase-config.sh workbase-web:ci; then
+            echo "빈 WB_PRODUCTS가 통과했다"; exit 1
+          fi

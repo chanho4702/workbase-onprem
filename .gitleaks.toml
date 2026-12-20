@@ -1,0 +1,28 @@
+# gitleaks 설정 — 기본 규칙 + WorkBase 토큰 형식. 이 리포에는 어떤 비밀값도 있으면 안 된다(설치 때 생성).
+title = "workbase-onprem"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "workbase-pat"
+description = "WorkBase 개인 API 토큰"
+regex = '''chanho_pat_[A-Za-z0-9_-]{16,}'''
+keywords = ["chanho_pat_"]
+
+[[rules]]
+id = "workbase-agent-token"
+description = "WorkBase AI 직원·러너 토큰"
+regex = '''\b(agp|agr)_[A-Za-z0-9_-]{16,}'''
+keywords = ["agp_", "agr_"]
+
+[[rules]]
+id = "hex-secret-assignment"
+description = "64자리 hex 비밀값 대입(생성 비밀값 형식)"
+regex = '''(?i)(secret|token|password|passwd|key)[A-Z0-9_]*\s*[=:]\s*["']?[0-9a-f]{64}\b'''
+keywords = ["secret", "token", "password", "passwd", "key"]
+
+[allowlist]
+description = "이미지 digest는 비밀이 아니다"
+regexes = ['''sha256:[0-9a-f]{64}''']
+paths = ['''versions\.lock''']

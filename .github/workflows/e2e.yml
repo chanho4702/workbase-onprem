@@ -1,0 +1,55 @@
+name: e2e
+
+# 수동 실행 전용 — 선행 작업 S1(서비스 이미지 공개)·S2(프론트 dist 이미지)가 끝나기 전에는 끝까지 통과할 수 없다.
+# S1·S2가 끝나면 push/schedule 트리거를 추가한다.
+on:
+  workflow_dispatch:
+    inputs:
+      products:
+        description: "WORKBASE_PRODUCTS"
+        default: "wiki,alm,board,agent"
+        required: true
+      allow_missing_ui:
+        description: "S2 전: 화면 dist 없이 진행(--allow-missing-ui)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: 설치 → doctor --acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 호스트 준비(디스크 확보 — 사전 점검 40GiB는 하드 점검)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /var/lib/docker /
+          sudo sysctl -w vm.max_map_count=262144
+          echo "127.0.0.1 work.example.test" | sudo tee -a /etc/hosts
+      - name: install.sh
+        env:
+          PRODUCTS: ${{ inputs.products }}
+          MISSING_UI: ${{ inputs.allow_missing_ui }}
+        run: |
+          extra=()
+          [ "$MISSING_UI" = "true" ] && extra+=(--allow-missing-ui)
+          sudo ./install.sh --non-interactive --yes \
+            --domain work.example.test --products "$PRODUCTS" --tls selfsigned \
+            --admin-email e2e-admin@example.test --admin-password-file "$RUNNER_TEMP/admin-pw" \
+            "${extra[@]}"
+      - name: doctor
+        if: always()
+        run: sudo workbase doctor --acceptance
+      - name: 상태·로그(실패 시)
+        if: failure()
+        run: |
+          sudo workbase status || true
+          sudo workbase logs --tail 200 || true
+      - name: 임시 비밀번호 파일 삭제
+        if: always()
+        run: sudo rm -f "$RUNNER_TEMP/admin-pw"
