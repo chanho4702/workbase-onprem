@@ -40,6 +40,14 @@ ALM_SCM_SYNC	config	n	polling	^(webhook|polling|both)$	WorkTrack Git 연동 방�
 ALM_SCM_POLL_INTERVAL	config	n	5m	^[0-9]+[smh]$	Git 폴링 주기
 ALM_WEBHOOK_PUBLIC_URL	config	n		^(https?://[^[:space:]]+)?$	Git 웹훅 페이로드 URL 오리진(비우면 브라우저 오리진)
 BOARD_ANONYMOUS_READ	config	n	false	^(true|false)$	WorkTalk 게시글 익명 읽기
+ALM_TRASH_RETENTION_DAYS	config	n	60	^[0-9]{1,4}$	WorkTrack 휴지통 자동 비우기(일)
+COLLABORATION_MAX_DOCUMENT_BYTES	config	n	10485760	^[0-9]{4,10}$	WorkPage 공동 편집 문서 최대 크기(바이트)
+AGENT_ANTHROPIC_API_URL	config	n	https://api.anthropic.com	^https?://[^[:space:]]+$	WorkMate LLM API 주소(사내 프록시가 있으면 그 주소)
+AGENT_ALERT_MAIL_TO	config	n		^([^@[:space:],]+@[^@[:space:],]+)?(,[^@[:space:],]+@[^@[:space:],]+)*$	WorkMate 경보 메일 수신자(쉼표)
+MAIL_SSL_TYPE	config	n		^(|letsencrypt|manual|self-signed)$	메일 full 모드 TLS 방식(docker-mailserver SSL_TYPE)
+MAIL_ENABLE_CLAMAV	config	n	0	^(0|1)$	메일 full 모드 ClamAV(메모리 +1GiB)
+MAIL_LOG_LEVEL	config	n	info	^(error|warn|info|debug|trace)$	메일 full 모드 로그 수준
+PLATFORM_HTTP_SLO	config	n	50ms,100ms,200ms,300ms,500ms,1s,2s,5s	^[0-9]+(ms|s)(,[0-9]+(ms|s))*$	HTTP 지연 히스토그램 경계(메트릭)
 LOKI_RETENTION_PERIOD	config	n	720h	^[0-9]+h$	로그 보존 기간
 PROMETHEUS_RETENTION	config	n	15d	^[0-9]+[dhw]$	메트릭 보존 기간
 PROMETHEUS_RETENTION_SIZE	config	n	5GB	^[0-9]+(MB|GB)$	메트릭 보존 용량

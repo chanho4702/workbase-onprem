@@ -35,8 +35,36 @@ wb_schema_keys_of() {
 # wb_schema_check_value <키> <값> — 정규식이 있으면 검사. 실패면 1.
 wb_schema_check_value() {
   local key="$1" val="$2" re="${WB_SCHEMA_RE[$1]:-}"
-  [[ -z "$re" || -z "$val" ]] && return 0
-  [[ "$val" =~ $re ]]
+  [[ -z "$val" ]] && return 0
+  if [[ -n "$re" ]] && ! [[ "$val" =~ $re ]]; then return 1; fi
+  _wb_semantic_check "$key" "$val"
+}
+
+# 정규식으로 못 거르는 의미 검사(P3-03): 포트 범위·IPv4 옥텟·CIDR 길이·예약 realm.
+_wb_ipv4_ok() {
+  local ip="$1" o
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  IFS=. read -r -a _oct <<<"$ip"
+  for o in "${_oct[@]}"; do (( 10#$o <= 255 )) || return 1; done
+}
+_wb_cidr_ok() {
+  local c="$1" ip="${1%/*}" len="${1##*/}"
+  [[ "$c" == */* && "$len" =~ ^[0-9]{1,3}$ ]] || return 1
+  if [[ "$ip" == *:* ]]; then (( 10#$len <= 128 )); return; fi
+  _wb_ipv4_ok "$ip" && (( 10#$len <= 32 ))
+}
+_wb_semantic_check() {
+  local key="$1" val="$2" c
+  case "$key" in
+    *_PORT) [[ "$val" =~ ^[0-9]+$ ]] && (( 10#$val >= 1 && 10#$val <= 65535 )) ;;
+    TRUSTED_PROXY_CIDRS|ADMIN_ALLOW_CIDRS)
+      IFS=, read -r -a _cidrs <<<"$val"
+      for c in "${_cidrs[@]}"; do _wb_cidr_ok "$c" || return 1; done ;;
+    WORKBASE_SUBNET) _wb_cidr_ok "$val" ;;
+    KC_REALM) [[ "$val" != master ]] ;;
+    WORKBASE_DOMAIN) if [[ "$val" =~ ^[0-9.]+$ ]]; then _wb_ipv4_ok "$val"; fi ;;
+    *) return 0 ;;
+  esac
 }
 
 # 설정 파일(workbase.env) 검증: 필수 키 존재, 형식, 조합 규칙(products.sh)은 따로.
