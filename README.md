@@ -39,7 +39,7 @@ sudo ./install.sh --non-interactive --yes \
 | OS | Ubuntu 22.04/24.04 LTS, RHEL/Rocky/Alma 9 | x86_64(linux/amd64)만 지원 |
 | 커널·cgroup | 5.4 이상, cgroup v2 | 메모리 상한 동작의 전제 |
 | Docker | Engine 24 이상, Compose v2.24 이상 | rootful 권장(rootless는 경고) |
-| 메모리 | 코어 약 4.4GiB에 제품·옵션을 더한 값 + 여유 1GiB | 표: [docs/sizing.md](docs/sizing.md) |
+| 메모리 | 선택 조합의 상한 합 이상(미만이면 설치 중단), 상한 합×1.25+2GiB 권장(미만이면 경고) — 코어만 약 4.4GiB | 표: [docs/sizing.md](docs/sizing.md) |
 | 디스크 | `/var/lib/docker`에 40GiB 이상 여유 | |
 | 포트 | 80, 443 | 메일 full 모드만 25·465·587·993 추가 |
 | 네트워크 | `ghcr.io`·`docker.io`·`quay.io`에 HTTPS 접근 | 폐쇄망 설치는 M2 |
@@ -111,7 +111,7 @@ workbase version
 | ID | 선행 작업 | 끝나기 전 증상 | 우회 |
 |---|---|---|---|
 | **S1** | 서비스 이미지 패키지 7종(`eureka-server`·`gateway-server`·`auth-server`·`org-service`·`backend-server`·`search-service`·`agent-service`)을 GHCR **공개**로 전환 | `images pull` 단계에서 `unauthorized`·`denied`로 설치가 멈춘다. 설치기가 S1을 안내한다 | 없음(인증 pull은 지원하지 않음) |
-| **S2** | 프론트 dist 운반 이미지(`ghcr.io/chanho4702/{wiki-front,alm-front,myfront}-dist:<tag>`) 발행 | web 이미지 빌드가 실패한다. `--allow-missing-ui`를 주면 위키·ALM 경로에 "화면 미포함" 안내가 뜨고 API만 동작한다. `doctor`가 경고를 낸다 | `--allow-missing-ui`(시험용) |
+| **S2** | 프론트 dist 운반 이미지(`ghcr.io/chanho4702/{wiki-front,alm-front,myfront}-dist:<tag>`) 발행 | web 이미지 빌드가 실패한다. `--allow-missing-ui`를 주면 위키·ALM 경로에 "화면 미포함" 안내가 뜨고 API만 동작한다. `doctor`는 경고, `doctor --acceptance`(설치 인수 스모크)는 실패로 본다 | `--allow-missing-ui`(시험용) |
 | **S3** | 포털(myFront) 온프렘 모드 | 포털 `/`은 내장 임시 앱 런처다. WorkTalk·WorkMate는 화면 없이 API만 동작한다 | 없음 |
 | **S5** | Keycloak React 테마 jar를 릴리스 자산으로 발행(`versions.lock`의 `keycloak-theme`) | 로그인 화면이 이 리포의 CSS 테마(`platform`)로 나온다. 기능 차이는 없다 | 자동 폴백 |
 | **S7** | agent-service의 하네스 경로 기본값이 개발 머신 경로다 | compose가 빈 값으로 덮는다. 하네스 번들 기능은 비활성(WARN 로그 1줄)이다 | 적용됨 |

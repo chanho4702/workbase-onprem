@@ -54,8 +54,10 @@ sudo ./install.sh --domain 192.0.2.10 --products wiki --tls off --insecure-http
 ## 4. 첫 관리자
 
 1. `workbase admin create --email ops@example.com`을 실행하면 Keycloak realm에 사용자가 생긴다(realm 역할 `ADMIN`, 임시 비밀번호).
-2. 그 사람이 `/wiki/`이나 `/alm/`에서 한 번 로그인한다. 이때 WorkBase 계정(auth)이 생기고, 조직 미등록이라 "승인 대기" 화면이 보인다.
-3. `workbase admin bootstrap --email ops@example.com`을 실행하면 auth 사용자 id를 찾아 `PLATFORM_BOOTSTRAP_ADMIN_ID`로 지정하고 org-service를 재생성한다. org-service가 전역 관리자를 부여하고 승인 대기를 푼다.
+   - 임시 비밀번호는 **제어 터미널에만** 보이거나 `--password-file <경로>`(권한 600, 계정을 바꾸기 전에 먼저 씀)로 받는다. 둘 다 없으면(CI·`nohup` 등) 아무것도 바꾸지 않고 멈춘다 — 표준출력·로그로는 내보내지 않는다.
+   - 다시 실행해도 안전하다: 이미 있으면 ADMIN 역할·활성 상태를 보장하고 **기존 비밀번호는 바꾸지 않는다**. 같은 이메일이 다른 사용자명에 묶여 있거나 사용자명이 다른 이메일로 이미 있으면 멈춘다.
+2. 그 사람이 로그인한다 — 설치 안내에 나온 주소(`/wiki/`·`/alm/`, 화면이 없는 조합이면 `/oauth2/authorization/keycloak`). 이때 WorkBase 계정(auth)이 생기고, 조직 미등록이라 "승인 대기" 화면이 보인다.
+3. `workbase admin bootstrap --email ops@example.com`을 실행하면 지정 대상을 확인한다 — Keycloak에서 그 이메일 사용자가 정확히 1명이고 활성·ADMIN 역할인지 보고, 그 **Keycloak subject**(토큰 `sub`)로 auth 계정을 찾는다(이메일로 찾지 않는다 — auth의 이메일은 유일하지 않고 다른 로그인 경로로 같은 이메일이 생길 수 있다). 확인되면 `PLATFORM_BOOTSTRAP_ADMIN_ID`로 지정하고 org-service를 재생성한다(실패하면 설정을 되돌린다). org-service가 전역 관리자를 부여하고 승인 대기를 푼다.
 4. 다시 로그인하면 관리 화면이 열린다.
 
 ## 5. 제거
@@ -63,7 +65,6 @@ sudo ./install.sh --domain 192.0.2.10 --products wiki --tls off --insecure-http
 `workbase uninstall`은 M3다. 지금은 수동으로 지운다(데이터가 지워지니 주의).
 
 ```bash
-sudo workbase down
-sudo docker compose -p workbase down -v      # 볼륨(데이터)까지 삭제
+sudo workbase compose down -v                 # 컨테이너·볼륨(데이터)까지 삭제 — 설치기와 같은 프로젝트·env 파일로
 sudo rm -rf /opt/workbase /etc/workbase /var/lib/workbase /usr/local/bin/workbase
 ```
