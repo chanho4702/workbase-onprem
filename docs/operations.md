@@ -7,12 +7,13 @@ sudo workbase status                 # 릴리스·제품·모드·컨테이너 �
 sudo workbase doctor                 # 진단(설정·컨테이너·경로·Keycloak issuer·gRPC 경고·OOM·디스크·인증서·시계)
 sudo workbase doctor --acceptance    # 인수 기준(설치 직후와 같은 판정 — 경고도 실패로 보는 항목이 있다)
 sudo workbase logs gateway -f --since 10m
-sudo workbase restart wiki-backend   # 이 설치에서 활성인 서비스만 지정할 수 있다
+sudo workbase restart wiki-backend   # 이 설치에서 활성인 서비스만 지정할 수 있다(그 서비스만 healthy 대기)
+sudo workbase up postgres            # 부분 기동 — 지정 서비스와 그 depends_on만 기다린다(전체 판정은 인자 없는 up·doctor --acceptance)
 ```
 
-관리 명령(`up`·`restart`·`config check`·`admin`·`grpc`·`images`·`doctor`·`compose`)은 한 번에 하나만 돈다(`/var/lib/workbase/.lock`). `install.sh`가 도는 동안에도 막힌다.
+관리 명령(`up`·`restart`·`config check`·`admin`·`grpc`(status·check 포함)·`images`·`doctor`·`compose`)은 한 번에 하나만 돈다(`/var/lib/workbase/.lock`). `install.sh`가 도는 동안에도 막힌다.
 
-CLI는 `docker compose`를 **깨끗한 환경**으로 부른다 — 운영자 셸에 남은 `COMPOSE_PROFILES`·`*_IMAGE`·`PLATFORM_GRPC_TOKEN`·`HTTP_PORT` 같은 변수는 무시되고 세 env 파일(`workbase.env`·`secrets.env`·`derived.env`)만 쓰인다. 렌더 결과(서비스 집합·이미지·포트·gRPC 토큰·모드)는 기동 전에 설정과 다시 대조한다. 그래서 `docker compose`를 직접 부르지 말고 `sudo workbase compose …`를 쓴다.
+CLI는 `docker compose`를 **깨끗한 환경**으로 부른다(도커 접속·프록시 변수만 남기고 나머지는 지운다 — 값을 프로세스 인수로 옮기지 않으므로 인증 프록시 URL도 `ps`에 보이지 않는다) — 운영자 셸에 남은 `COMPOSE_PROFILES`·`*_IMAGE`·`PLATFORM_GRPC_TOKEN`·`HTTP_PORT` 같은 변수는 무시되고 세 env 파일(`workbase.env`·`secrets.env`·`derived.env`)만 쓰인다. 렌더 결과(서비스 집합·이미지·포트·gRPC 토큰·모드)는 기동 전에 설정과 다시 대조한다. 그래서 `docker compose`를 직접 부르지 말고 `sudo workbase compose …`를 쓴다.
 
 ## 설정 바꾸기
 
@@ -33,7 +34,7 @@ sudo workbase grpc enforce           # check 통과 시에만 enforce로 올림
 sudo workbase grpc monitor           # 되돌리기
 ```
 
-판정은 "로그를 못 읽었으니 0건"으로 넘어가지 않는다 — 컨테이너·로그 조회 실패, 검사 대상(org-service, 설치된 wiki-backend·alm-backend)이 안 떠 있음, 기동 때 토큰이 비어 있었다는 메시지는 모두 실패다. 모드는 `workbase.env` 값이 아니라 **org-service 기동 로그의 실제 모드**로 확인한다.
+판정은 "로그를 못 읽었으니 0건"으로 넘어가지 않는다 — 컨테이너·로그 조회 실패, 검사 대상(org-service, 설치된 wiki-backend·alm-backend)이 안 떠 있음, 기동 때 토큰이 비어 있었다는 메시지는 모두 실패다. 모드는 `workbase.env` 값이 아니라 **org-service 기동 로그의 실제 모드**로 확인한다. 검사 대상 중 하나라도 `OFF`면 경고 0을 믿지 않고 거부한다(OFF는 호출을 보지 않는다). 설치 재실행에서 이미 enforce인 경우도 실제 ENFORCE 기동이 확인돼야 "already"로 보고, 확인 못 하면 `unverified`다.
 
 `enforce`는 경고 0 확인 → 전환 → org-service가 ENFORCE로 떴는지 확인(아니면 이전 모드로 되돌림) → 전환 직후 경고 0(아니면 monitor로 되돌림) → 인수 스모크 순으로 진행하고, 하나라도 실패하면 종료 코드 1이다. `install.sh --grpc-enforce`(또는 `--yes`)로 요청했는데 enforce에 도달하지 못하면 설치도 실패로 끝난다.
 
