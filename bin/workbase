@@ -70,6 +70,7 @@ need_root() {
 }
 
 cmd_up() {
+  local scope=""
   need_root; wb_lock
   wb_prepare
   [[ $# -gt 0 ]] && wb_require_active_services "$@"
@@ -78,15 +79,14 @@ cmd_up() {
   wb_step "기동"
   if [[ $# -gt 0 ]]; then
     # 부분 기동은 지정 서비스 + depends_on 폐포만 기다린다(전체 설치 판정은 인자 없는 up과 doctor --acceptance).
-    WB_STATE_SCOPE="$(wb_service_closure "$@")" || exit 1
-    export WB_STATE_SCOPE
+    scope="$(wb_service_closure "$@")" || exit 1
     wb_compose up -d --no-build --pull never "$@" || wb_die "docker compose up 실패"
   else
     wb_compose up -d --no-build --pull never --remove-orphans || wb_die "docker compose up 실패"
   fi
-  wb_wait_healthy "${WB_UP_TIMEOUT:-900}" || exit 1
-  wb_check_oneshots || exit 1
-  if [[ $# -gt 0 ]]; then wb_ok "준비됨: ${WB_STATE_SCOPE}"; unset WB_STATE_SCOPE; return 0; fi
+  wb_wait_healthy "${WB_UP_TIMEOUT:-900}" "$scope" || exit 1
+  wb_check_oneshots "$scope" || exit 1
+  if [[ $# -gt 0 ]]; then wb_ok "준비됨: ${scope}"; return 0; fi
   wb_ok "모든 서비스가 준비됐습니다 — $(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PUBLIC_URL)"
 }
 
@@ -97,7 +97,7 @@ cmd_restart() {
   wb_require_active_services "$@"
   wb_compose_check || wb_die "compose 렌더·모델 대조 실패"
   wb_compose up -d --no-build --pull never --force-recreate --no-deps "$@" || wb_die "docker compose up 실패"
-  WB_STATE_SCOPE="$*" wb_wait_healthy 600 || exit 1   # --no-deps — 지정 서비스만 본다
+  wb_wait_healthy 600 "$*" || exit 1   # --no-deps — 지정 서비스만 본다
   wb_ok "재생성 완료: $*"
 }
 
@@ -160,32 +160,41 @@ cmd_admin() {
       wb_kc_ensure_admin "$email" "$username" "$pwfile" || exit 1
       wb_info "다음: $(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PUBLIC_URL)$(wb_login_path)에서 한 번 로그인 → 'workbase admin bootstrap --email ${email}'" ;;
     bootstrap)
-      local id prev recreated=0
+      local id prev attempted=0
       id="$(wb_bootstrap_target_id "$email")" || exit 1
       prev="$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID)"
       wb_env_set "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID "$id" || wb_die "설정을 쓰지 못했습니다"
-      wb_derive || wb_die "파생값 계산 실패"
-      if wb_compose_check && wb_compose up -d --no-build --pull never --no-deps --force-recreate org-service >/dev/null; then
-        recreated=1
-        # org-service만 본다 — 무관한 서비스 상태 때문에 되돌리지 않게.
-        WB_STATE_SCOPE=org-service wb_wait_healthy 300 && {
+      if wb_derive && wb_compose_check; then
+        # 여기부터는 재생성을 "시도"한 것이다 — compose가 비정상 종료해도 옛 컨테이너가 그대로라는 보장은 없다.
+        attempted=1
+        if wb_compose up -d --no-build --pull never --no-deps --force-recreate org-service >/dev/null \
+           && wb_wait_healthy 300 org-service; then   # org-service만 — 무관한 서비스 상태로 되돌리지 않게
           wb_ok "첫 관리자 지정: auth id ${id}(${email}, Keycloak subject 대조) — org-service가 GLOBAL ADMIN을 부여하고 승인 대기를 해제합니다. 다시 로그인하세요."
-          return 0; }
-      fi
-      # 실패 — 설정과 실행 중 컨테이너를 이전 값으로 되돌린다.
-      wb_env_set "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID "$prev" || wb_err "설정 되돌리기 실패 — ${WB_CONFIG_FILE}의 PLATFORM_BOOTSTRAP_ADMIN_ID를 '${prev}'로 직접 고치세요."
-      if [[ $recreated == 1 ]]; then
-        if wb_derive && wb_compose up -d --no-build --pull never --no-deps --force-recreate org-service >/dev/null \
-           && WB_STATE_SCOPE=org-service wb_wait_healthy 300; then
-          wb_err "org-service가 새 값으로 준비되지 않아 이전 값(${prev:-빈 값})으로 다시 띄웠습니다."
-        else
-          wb_err "org-service를 이전 값으로 다시 띄우지 못했습니다 — 'workbase restart org-service'로 다시 시도하세요."
+          return 0
         fi
-        # 컨테이너는 새 id로 잠시 떴다 — 기동 중 부여가 이미 DB에 기록됐을 수 있다(되돌림은 설정·컨테이너만, DB 권한은 회수하지 않음).
-        wb_err "주의: org-service가 auth id ${id}로 잠시 기동했으므로 전역 관리자 부여가 이미 기록됐을 수 있습니다. 관리 화면(조직 → 구성원) 또는 'workbase logs org-service'에서 확인하고, 원치 않으면 그 화면에서 회수하세요."
-      else
-        wb_err "org-service를 재생성하지 않았습니다(렌더·기동 명령 실패) — 설정만 되돌렸고 DB는 바뀌지 않았습니다."
       fi
+      # ── 실패: 먼저 설정을 이전 값으로 되돌리고 다시 읽어 확인한다. 확인 못 하면 컨테이너는 건드리지 않는다
+      #    (실패한 id로 다시 띄우면서 "되돌렸다"고 보고하지 않게).
+      if ! wb_env_set "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID "$prev" \
+         || [[ "$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID)" != "$prev" ]] || ! wb_derive; then
+        wb_err "설정 되돌리기 실패 — ${WB_CONFIG_FILE}의 PLATFORM_BOOTSTRAP_ADMIN_ID가 아직 '${id}'일 수 있습니다."
+        wb_err "  org-service는 다시 띄우지 않았습니다. 디스크·권한을 확인하고 값을 '${prev}'로 고친 뒤 'workbase restart org-service'."
+        [[ $attempted == 1 ]] && wb_err "  org-service 재생성을 시도했으므로 auth id ${id}로 기동했을 수 있습니다 — 'workbase status'로 확인하세요."
+        exit 1
+      fi
+      if [[ $attempted == 0 ]]; then
+        wb_err "파생값·렌더 실패로 org-service 재생성을 시도하지 않았습니다 — 설정을 이전 값(${prev:-빈 값})으로 되돌렸고 컨테이너·DB는 바뀌지 않았습니다."
+        exit 1
+      fi
+      # 재생성을 시도했다 — 옛 컨테이너가 지워졌을 수 있으므로 이전 값으로 다시 띄워 실행 상태를 설정과 맞춘다.
+      if wb_compose_check && wb_compose up -d --no-build --pull never --no-deps --force-recreate org-service >/dev/null \
+         && wb_wait_healthy 300 org-service; then
+        wb_err "org-service가 새 값으로 준비되지 않아 이전 값(${prev:-빈 값})으로 다시 띄웠습니다."
+      else
+        wb_err "org-service를 이전 값으로 다시 띄우지 못했습니다(설정은 되돌림) — 'workbase status' 확인 후 'workbase restart org-service'."
+      fi
+      # 새 id로 잠시라도 기동했다면 기동 중 부여가 이미 DB에 기록됐을 수 있다(되돌림은 설정·컨테이너만, DB 권한은 회수하지 않음).
+      wb_err "주의: org-service가 auth id ${id}로 잠시 기동했을 수 있어 전역 관리자 부여가 이미 기록됐을 수 있습니다. 관리 화면(조직 → 구성원) 또는 'workbase logs org-service'에서 확인하고, 원치 않으면 그 화면에서 회수하세요."
       exit 1 ;;
     *) wb_die "admin create|bootstrap" ;;
   esac

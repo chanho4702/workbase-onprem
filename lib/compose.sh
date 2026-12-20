@@ -138,14 +138,15 @@ wb_compose_states() {
 # 상태 평가 — 0: 전부 준비, 1: 실패 확정, 2: 아직 진행 중. 결과 설명은 WB_STATE_PENDING / WB_STATE_FAILED 배열.
 # 상시 서비스는 running+healthy가 레플리카 수만큼, 1회성은 exited+0만 통과. exited·dead 상시 서비스는 즉시 실패.
 # only: "oneshot"이면 1회성만 본다.
-# WB_STATE_SCOPE(공백 구분 서비스 이름)가 있으면 그 서비스만 본다 — 부분 기동(up <서비스>)·재생성용.
+# 인수: 상태표 [only(oneshot|빈 값)] [scope(공백 구분 서비스 이름)]. scope는 호출자가 명시적으로만 넘긴다 —
+# 상속 환경변수를 읽지 않으므로 전체 판정(인자 없는 up·doctor --acceptance)이 우연히 부분 판정이 되지 않는다.
 wb_evaluate_states() {
-  local states="$1" only="${2:-}" svc reps kind s st h ec ok done_ok
+  local states="$1" only="${2:-}" scope="${3:-}" svc reps kind s st h ec ok done_ok
   WB_STATE_PENDING=(); WB_STATE_FAILED=()
   while read -r svc reps kind; do
     [[ -z "$svc" ]] && continue
     [[ -n "$only" && "$kind" != "$only" ]] && continue
-    [[ -n "${WB_STATE_SCOPE:-}" && " ${WB_STATE_SCOPE} " != *" ${svc} "* ]] && continue
+    [[ -n "$scope" && " ${scope} " != *" ${svc} "* ]] && continue
     ok=0; done_ok=0
     local seen=0
     while IFS='|' read -r s st h ec; do
@@ -174,13 +175,13 @@ wb_evaluate_states() {
   return 0
 }
 
-# 기대 서비스가 전부 준비될 때까지 기다린다. 조회 실패·실패 확정은 즉시 1.
+# 기대 서비스(또는 명시한 scope)가 준비될 때까지 기다린다. 인수: 제한초 [scope]. 조회 실패·실패 확정은 즉시 1.
 wb_wait_healthy() {
-  local timeout="${1:-900}" start states rc
+  local timeout="${1:-900}" scope="${2:-}" start states rc
   start="$(date +%s)"
   while :; do
     states="$(wb_compose_states)" || return 1
-    rc=0; wb_evaluate_states "$states" || rc=$?
+    rc=0; wb_evaluate_states "$states" "" "$scope" || rc=$?
     case "$rc" in
       0) return 0 ;;
       1) wb_err "실패한 서비스: ${WB_STATE_FAILED[*]} — 'workbase logs <서비스>'로 확인"; return 1 ;;
@@ -193,11 +194,11 @@ wb_wait_healthy() {
   done
 }
 
-# 1회성 작업(db-init·minio-init)이 exited 0으로 끝났는가. 조회 실패·컨테이너 없음·미완료도 실패.
+# 1회성 작업(db-init·minio-init)이 exited 0으로 끝났는가(인수: [scope]). 조회 실패·컨테이너 없음·미완료도 실패.
 wb_check_oneshots() {
-  local states rc=0
+  local scope="${1:-}" states rc=0
   states="$(wb_compose_states)" || return 1
-  wb_evaluate_states "$states" oneshot || rc=$?
+  wb_evaluate_states "$states" oneshot "$scope" || rc=$?
   case "$rc" in
     0) return 0 ;;
     1) wb_err "1회성 작업 실패: ${WB_STATE_FAILED[*]} — workbase logs <작업>" ;;

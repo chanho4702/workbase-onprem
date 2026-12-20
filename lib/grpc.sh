@@ -85,7 +85,7 @@ _wb_grpc_apply() {
   wb_derive || return 1
   wb_compose_check || return 1
   wb_compose up -d --no-build --pull never --no-deps --force-recreate org-service >/dev/null || { wb_err "org-service 재생성 실패"; return 1; }
-  WB_STATE_SCOPE=org-service wb_wait_healthy 300 || return 1   # 재생성한 org-service만 — 무관한 서비스로 전환을 되돌리지 않게
+  wb_wait_healthy 300 org-service || return 1   # 재생성한 org-service만 — 무관한 서비스로 전환을 되돌리지 않게
 }
 
 # 창(window, 초) 동안 경고가 0인지 본다. 조회 실패도 실패.
