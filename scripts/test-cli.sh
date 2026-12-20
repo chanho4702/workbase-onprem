@@ -568,6 +568,9 @@ read -r pass fail <"${WORK}/sub.counts"
   ( cmd_admin bootstrap --email a@example.test ) >"${WORK}/boot.out" 2>&1; rc=$?
   [[ $rc == 1 && "$(paste -sd, "$UPS")" == "up:77" ]] && grep -q '설정 되돌리기 실패' "${WORK}/boot.out" && ! grep -q '이전 값(.*)으로 다시 띄웠습니다' "${WORK}/boot.out" \
     && ok "설정 복원 실패 → 재생성·'복원' 보고 없이 실패" || bad "설정 복원 실패 경로 (rc=$rc ups=$(paste -sd, "$UPS"))"
+  # 4차: 재생성을 시도한 뒤 설정 복원까지 실패해도 DB 부여 가능성·회수 안내는 빠뜨리지 않는다
+  grep -q '기록됐을 수 있습니다' "${WORK}/boot.out" \
+    && ok "설정 복원 실패 경로에서도 DB 부여 가능성·회수 안내" || bad "설정 복원 실패 경로에 DB 부여 안내 없음"
   for sub in status check; do
     sed -n '/^cmd_grpc/,/^}/p' "${WB_HOME}/bin/workbase" | grep -A2 -E "^    ${sub}\)" | grep -q 'wb_lock' && ok "잠금: grpc ${sub}" || bad "잠금 없음: grpc ${sub}"
   done
