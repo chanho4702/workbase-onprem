@@ -90,13 +90,28 @@ wb_kc_ensure_admin() {
     wb_err "임시 비밀번호를 전달할 제어 터미널이 없습니다 — --password-file <경로>를 주세요(표준출력으로는 내보내지 않습니다)."
     return 1
   fi
-  # 정책: 12자 이상·사용자명/이메일 불포함 — 20자 영숫자 + 기호 하나
-  pw="$(wb_gen_secret alnum24)"; pw="${pw:0:20}-Wb"
-  # 후보 비밀번호는 대상 파일 옆 임시 파일(600)에 먼저 쓴다 — Keycloak을 바꾸기 전에 전달 경로를 확보하되,
-  # 실제로 설정됐을 때만 대상 파일로 옮긴다(재실행 KEPT·실패 때 기존 파일을 지우거나 덮지 않는다).
+  # 대상 파일 검사는 Keycloak을 건드리기 전에 — 디렉터리·특수 파일·없는 디렉터리는 거부.
   if [[ -n "$pwfile" ]]; then
-    stage="$(dirname "$pwfile")/.$(basename "$pwfile").wb-candidate"
-    _wb_write_secret_file "$stage" "$pw" || return 1
+    if [[ -d "$pwfile" ]]; then wb_err "--password-file이 디렉터리입니다: ${pwfile}"; return 1; fi
+    if [[ -e "$pwfile" && ! -f "$pwfile" ]] || [[ -L "$pwfile" ]]; then wb_err "--password-file이 일반 파일이 아닙니다(링크·장치 등): ${pwfile}"; return 1; fi
+    [[ -d "$(dirname "$pwfile")" ]] || { wb_err "--password-file 디렉터리가 없습니다: $(dirname "$pwfile")"; return 1; }
+  fi
+  # 정책: 12자 이상·사용자명/이메일 불포함 — 20자 영숫자 + 기호 하나. 생성 실패면 Keycloak에 닿기 전에 멈춘다.
+  pw="$(wb_gen_secret alnum24)" || { wb_err "임시 비밀번호를 만들지 못했습니다(openssl 확인)."; return 1; }
+  [[ "$pw" =~ ^[A-Za-z0-9]{24}$ ]] || { wb_err "임시 비밀번호 생성 결과가 올바르지 않습니다(openssl 확인)."; return 1; }
+  pw="${pw:0:20}-Wb"
+  # 후보 비밀번호는 호출마다 고유한 임시 파일(600, 대상과 같은 디렉터리)에 먼저 쓴다 — 전달 경로를 Keycloak 변경 전에
+  # 확보하되 실제로 설정됐을 때만 대상으로 옮긴다. 이전 실행이 남긴 복구 파일(mv 실패 등)은 건드리지 않는다.
+  if [[ -n "$pwfile" ]]; then
+    local old
+    for old in "$(dirname "$pwfile")/.$(basename "$pwfile").wb-candidate"*; do
+      [[ -e "$old" ]] && wb_warn "이전 실행이 남긴 임시 비밀번호 복구 파일이 있습니다(지우지 않음): ${old}"
+    done
+    stage="$(umask 077; mktemp "$(dirname "$pwfile")/.$(basename "$pwfile").wb-candidate.XXXXXX")" \
+      || { wb_err "임시 비밀번호 파일을 만들 수 없습니다: $(dirname "$pwfile")"; return 1; }
+    if ! { printf '%s\n' "$pw" >"$stage" && chmod 600 "$stage"; }; then
+      rm -f "$stage"; wb_err "임시 비밀번호 파일을 쓰지 못했습니다: ${stage}"; return 1
+    fi
   fi
   out="$(WB_NEWPW="$pw" _wb_kcadm '
     R="$KCADM_REALM"; EMAIL="$WB_ARG1"; WANT_USER="$WB_ARG2"
@@ -135,7 +150,8 @@ wb_kc_ensure_admin() {
   if [[ $pwset == 1 ]]; then
     # 새 임시 비밀번호가 Keycloak에 들어갔다 — 이후 단계가 실패했어도 반드시 전달한다.
     if [[ -n "$stage" ]]; then
-      if ! mv -f "$stage" "$pwfile"; then
+      # -T: 대상을 항상 파일로 본다(그 사이 디렉터리가 생겨도 안으로 옮기지 않음).
+      if [[ -d "$pwfile" ]] || ! mv -fT "$stage" "$pwfile"; then
         wb_err "임시 비밀번호를 설정했지만 ${pwfile}로 옮기지 못했습니다 — 비밀번호는 ${stage}(600)에 있습니다."
         return 1
       fi
