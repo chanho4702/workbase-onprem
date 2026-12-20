@@ -1,0 +1,78 @@
+# 옵션: 메일 — MAIL_MODE 스위치 하나(none·external·relay·full). 앱이 보는 것은 org-service의 SMTP 관문 하나다.
+#   none/external → 컨테이너 없음(external은 사내 SMTP를 MAIL_SEED_*로 심는다)
+#   relay → profile mail-relay(Postfix 발송 전용, 호스트 포트 없음 — 열면 오픈 릴레이)
+#   full  → profile mail-full(docker-mailserver, 우리 서버가 MX — 25·465·587·993 게시)
+# 개발용 Mailpit(dev 모드)은 고객판에 없다.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  mail-relay:
+    <<: *service
+    profiles: ["mail-relay"]
+    image: ${MAILRELAY_IMAGE:?MAILRELAY_IMAGE}
+    mem_limit: ${MAIL_RELAY_MEM_LIMIT:-128m}
+    hostname: ${MAIL_HOSTNAME:-mail.invalid}
+    environment:
+      ALLOWED_SENDER_DOMAINS: ${MAIL_DOMAIN:-invalid}
+      RELAYHOST: ${MAIL_RELAY_HOST:-}
+      RELAYHOST_USERNAME: ${MAIL_RELAY_USERNAME:-}
+      RELAYHOST_PASSWORD: ${MAIL_RELAY_PASSWORD:-}
+      HOSTNAME: ${MAIL_HOSTNAME:-mail.invalid}
+    healthcheck:
+      test: ["CMD-SHELL", "postfix status"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  mail:
+    <<: *service
+    profiles: ["mail-full"]
+    image: ${MAIL_IMAGE:?MAIL_IMAGE}
+    mem_limit: ${MAIL_MEM_LIMIT:-1g}
+    hostname: ${MAIL_HOSTNAME:-mail.invalid}
+    environment:
+      ENABLE_RSPAMD: "1"
+      ENABLE_OPENDKIM: "0"
+      ENABLE_OPENDMARC: "0"
+      ENABLE_POLICYD_SPF: "0"
+      ENABLE_AMAVIS: "0"
+      ENABLE_SPAMASSASSIN: "0"
+      ENABLE_CLAMAV: ${MAIL_ENABLE_CLAMAV:-0}
+      ENABLE_FAIL2BAN: "0"
+      SSL_TYPE: ${MAIL_SSL_TYPE:-}
+      PERMIT_DOCKER: connected-networks
+      LOG_LEVEL: ${MAIL_LOG_LEVEL:-info}
+      ONE_DIR: "1"
+    ports:
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+    volumes:
+      - mail-data:/var/mail
+      - mail-state:/var/mail-state
+      - mail-logs:/var/log/mail
+      - mail-config:/tmp/docker-mailserver
+    healthcheck:
+      test: ["CMD-SHELL", "ss --listening --tcp | grep -P 'LISTEN.+:smtp' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  mail-data:
+  mail-state:
+  mail-logs:
+  mail-config:

@@ -1,0 +1,44 @@
+# WorkTalk(게시판) — profile `board`. board-service REST :9100.
+# 화면은 포털(myFront 온프렘 모드) 안에 있다 — 그 빌드가 나오기 전에는 API만 동작한다(README 알려진 제약).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  board-service:
+    <<: *service
+    profiles: ["board"]
+    image: ${BOARD_IMAGE:?BOARD_IMAGE}
+    labels:
+      platform.metrics.port: "9100"
+    mem_limit: ${BOARD_MEM_LIMIT:-448m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      BOARD_DB_URL: jdbc:postgresql://postgres:5432/boarddb
+      BOARD_DB_USERNAME: workbase
+      BOARD_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      EUREKA_URI: http://eureka:8761/eureka
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      ORG_GRPC_HOST: org-service
+      PLATFORM_GRPC_TOKEN: ${PLATFORM_GRPC_TOKEN:?PLATFORM_GRPC_TOKEN}
+      BOARD_ANONYMOUS_READ: ${BOARD_ANONYMOUS_READ:-false}
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+      eureka: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s

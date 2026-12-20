@@ -1,0 +1,13 @@
+# Grafana 부팅 시 Prometheus 데이터소스 자동 등록 — 메트릭(Alloy → remote-write → Prometheus).
+# uid는 대시보드 JSON이 고정으로 참조한다(바꾸면 대시보드 패널이 데이터소스를 잃는다). 기본 데이터소스는 Loki 그대로.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: false
+    editable: true
+    jsonData:
+      timeInterval: 15s   # Alloy 스크레이프 주기 — $__rate_interval 계산 기준

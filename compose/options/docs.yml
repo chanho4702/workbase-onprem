@@ -1,0 +1,55 @@
+# 옵션: 공개 문서 인스턴스 — DOCS=on → profile docs(기본 끔). /docs/ 를 로그인 없이 읽는 위키.
+# 팀 위키와 같은 이미지·다른 DB(docsdb)·docs 프로필. 게이트웨이를 타지 않고 web이 /api/docs/를 직접 프록시한다.
+# 쓰기는 임포터 토큰(X-Docs-Import-Token)만 — web이 바깥에서 온 그 헤더를 지운다. 임포터 호스트 포트는 없다
+# (내부망에서 `workbase compose exec`로만 — 운영 문서).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  docs-backend:
+    <<: *service
+    profiles: ["docs"]
+    image: ${WIKI_IMAGE:?WIKI_IMAGE}
+    labels:
+      platform.metrics.port: "9110"
+    mem_limit: ${DOCS_MEM_LIMIT:-448m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker,docs
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      WIKI_DB_URL: jdbc:postgresql://postgres:5432/docsdb
+      WIKI_DB_USERNAME: workbase
+      WIKI_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      WIKI_EUREKA_ENABLED: "false"
+      WIKI_GRPC_ENABLED: "false"
+      WIKI_S3_ENABLED: "false"
+      REDIS_HOST: valkey
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD}
+      WIKI_FILES_DIR: /data/attachments
+      WIKI_PUBLIC_URL: ${DOCS_PUBLIC_URL:?DOCS_PUBLIC_URL}
+      DOCS_IMPORT_TOKEN: ${DOCS_IMPORT_TOKEN:?DOCS_IMPORT_TOKEN}
+    volumes:
+      - docs-attachments:/data/attachments
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+      valkey: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9110'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s
+
+volumes:
+  docs-attachments:

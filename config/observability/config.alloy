@@ -1,0 +1,103 @@
+// Grafana Alloy — 모든 도커 컨테이너 stdout을 발견해 Loki로, 라벨 붙은 컨테이너의 메트릭을 Prometheus로 전달하는 "배달부".
+// 앱은 Loki를 몰라도 된다(디커플). 새 서비스는 JSON만 뱉으면 자동으로 수집된다.
+
+// 1) 도커 소켓에서 실행 중인 컨테이너 발견.
+discovery.docker "all" {
+  host = "unix:///var/run/docker.sock"
+}
+
+// 2) 라벨 정리 — 저 카디널리티만 라벨로(고 카디널리티 필드는 쿼리시 `| json`으로 파싱).
+discovery.relabel "containers" {
+  targets = discovery.docker.all.targets
+
+  // /workbase-gateway-1 → container="workbase-gateway-1"
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  // compose 서비스명(gateway, board-service, ...) 라벨로.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+// 3) 로그 tail → Loki push. requestId/status/latencyMs는 라벨이 아니라 로그라인 JSON에 남아
+//    Grafana에서 `{service="gateway"} | json | status=503` 식으로 질의한다.
+loki.source.docker "all" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = { job = "docker" }
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// ── 메트릭 (2026-11-04) ─────────────────────────────────────────────────────────
+// 같은 도커 발견 결과에서 라벨 `platform.metrics.port`가 있는 컨테이너만 골라 /actuator/prometheus를 긁고
+// Prometheus(remote-write 수신)로 보낸다. 앱은 Prometheus를 모른다 — 엔드포인트만 내면 된다(compose x-metrics).
+// 엔드포인트는 내부망 전용이다(호스트 포트 미발행·nginx/게이트웨이 라우트 없음).
+discovery.relabel "metrics" {
+  targets = discovery.docker.all.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_platform_metrics_port"]
+    regex         = ".+"
+    action        = "keep"
+  }
+  // compose 기본망(workbase_default) 주소로만 긁는다 — nginx처럼 두 망에 붙은 컨테이너가 망마다 대상이 되지 않게.
+  rule {
+    source_labels = ["__meta_docker_network_name"]
+    regex         = ".+_default"
+    action        = "keep"
+  }
+  // 주소 = 컨테이너 IP + 라벨 포트. 도커 발견은 노출 포트마다 대상을 하나씩 내지만(예: REST+gRPC),
+  // 아래에서 라벨이 같아지므로 스크레이프 풀이 하나로 합친다.
+  rule {
+    source_labels = ["__meta_docker_network_ip", "__meta_docker_container_label_platform_metrics_port"]
+    separator     = ":"
+    target_label  = "__address__"
+  }
+  // 경로 기본은 prometheus.scrape의 metrics_path. 라벨 `platform.metrics.path`가 있으면 그것.
+  rule {
+    source_labels = ["__meta_docker_container_label_platform_metrics_path"]
+    regex         = "(.+)"
+    target_label  = "__metrics_path__"
+  }
+  // 저카디널리티 라벨만 — 로그와 같은 이름(service, container)이라 Grafana에서 로그↔메트릭을 같은 값으로 오간다.
+  // instance는 IP 대신 컨테이너 이름(IP는 재생성마다 바뀐다). wiki-backend 레플리카 N개는 container로 갈린다.
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "instance"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+prometheus.scrape "platform" {
+  targets         = discovery.relabel.metrics.output
+  job_name        = "platform"
+  metrics_path    = "/actuator/prometheus"
+  scrape_interval = "15s"
+  scrape_timeout  = "10s"
+  forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.remote_write "default" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}

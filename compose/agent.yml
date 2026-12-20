@@ -1,0 +1,60 @@
+# WorkMate(에이전트) — profile `agent`. agent-service REST :9160(게이트웨이 DNS 직결).
+# 워커를 이 컨테이너에서 돌리지 않는다(AGENT_IN_PROCESS_EXECUTION=false). 플랫폼 러너(agent-runner)는 첫 판에서 제외 —
+# 서드파티 CLI 재배포 조건 확인 전에는 배포물에 싣지 않는다(설계 Q4). 사용자 PC 러너(LOCAL run)는 그대로 쓸 수 있다.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  agent-service:
+    <<: *service
+    profiles: ["agent"]
+    image: ${AGENT_IMAGE:?AGENT_IMAGE}
+    labels:
+      platform.metrics.port: "9160"
+    mem_limit: ${AGENT_MEM_LIMIT:-640m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      PLATFORM_GRPC_TOKEN: ${PLATFORM_GRPC_TOKEN:?PLATFORM_GRPC_TOKEN}
+      AGENT_DB_URL: jdbc:postgresql://postgres:5432/agentdb
+      AGENT_DB_USERNAME: workbase
+      AGENT_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      PLATFORM_ISSUER: http://localhost:9000
+      PLATFORM_AUDIENCE: platform-api
+      AUTH_BASE_URL: http://auth-server:9000
+      # 위키·ALM이 설치되지 않은 조합에서도 주소는 넘긴다 — 미설치 시 동작은 소스 확인 과제(설계 §10 S8, README 알려진 제약).
+      ALM_BASE_URL: http://alm-backend:9120
+      WIKI_BASE_URL: http://wiki-backend:9110
+      ORG_BASE_URL: http://org-service:9130
+      ORG_GRPC_HOST: org-service
+      AGENT_INTERNAL_SECRET: ${AUTH_AGENT_ADMIN_SECRET:?AUTH_AGENT_ADMIN_SECRET}
+      ORG_INTERNAL_TOKEN: ${ORG_AGENT_TOKEN:?ORG_AGENT_TOKEN}
+      AGENT_CREDENTIAL_MASTER_KEY: ${AGENT_CREDENTIAL_MASTER_KEY:?AGENT_CREDENTIAL_MASTER_KEY}
+      AGENT_ANTHROPIC_API_URL: ${AGENT_ANTHROPIC_API_URL:-https://api.anthropic.com}
+      AGENT_ALERT_MAIL_TO: ${AGENT_ALERT_MAIL_TO:-}
+      AGENT_IN_PROCESS_EXECUTION: "false"
+      # 하네스 번들(우리 개발팀 규약)은 고객판에 없다. 빈 값을 명시해 이미지의 개발 머신 기본 경로를 덮는다
+      # (비면 기동 WARN + health 컴포넌트 harnessBundle=WARNING — 기능만 꺼진다. 소스 기본값 제거는 S7).
+      HARNESS_BUNDLE: ""
+      HARNESS_ROOT_FILES: ""
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9160'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s

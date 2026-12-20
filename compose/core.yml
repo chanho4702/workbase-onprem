@@ -1,0 +1,375 @@
+# 코어 — 어떤 제품 조합에도 항상 뜬다(profile 없음).
+# postgres · valkey · keycloak · eureka · gateway · auth-server · org-service · minio · minio-init · db-init · web
+#
+# 서비스가 읽는 env 이름은 소스 리포 compose와 같다(바꾸지 않는다). 값은 세 env-file에서 온다:
+#   workbase.env(사람) · secrets.env(설치기가 생성) · derived.env(CLI 파생 — 공개 URL·issuer·이미지 등)
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+
+# 상시 서비스 공통: 재시작 정책·로그 상한·이미지 자동 pull 금지(이미지는 CLI가 versions.lock 기준으로만 확보한다).
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+
+# 1회성 작업(다시 돌면 안 되는 것이 아니라 "매 up마다 멱등하게 한 번 도는 것").
+x-oneshot: &oneshot
+  restart: "no"
+  pull_policy: never
+  logging: *default-logging
+
+# Java 서비스 힙 — 컨테이너 mem_limit의 50%, 힙 OOM이면 즉시 종료(restart가 되살린다).
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  postgres:
+    <<: *service
+    image: ${POSTGRES_IMAGE:?POSTGRES_IMAGE}
+    mem_limit: ${POSTGRES_MEM_LIMIT:-768m}
+    # pg_stat_statements: 느린 질의 진단. 확장은 db-init이 DB마다 만든다.
+    command: ["postgres", "-c", "max_connections=300", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=top"]
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: workbase
+      # 빈 볼륨 최초 초기화 때만 반영된다 — 이후 교체는 운영 문서의 절차로.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      # -h 127.0.0.1: 최초 init 중 소켓 전용 임시 서버를 healthy로 오판하지 않게 TCP 강제.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U workbase -d keycloak"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  # DB 준비 — 매 `workbase up`마다 돈다. 선택 제품의 DB(WB_DATABASES, CLI 파생)를 없을 때만 만들고 pg_stat_statements를 붙인다.
+  # 제품을 나중에 추가해도 같은 경로로 DB가 생긴다(빈 볼륨 최초 init에만 기대지 않는다).
+  db-init:
+    <<: *oneshot
+    image: ${POSTGRES_IMAGE:?POSTGRES_IMAGE}
+    entrypoint: ["/bin/sh", "/workbase/db-init.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: workbase
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      WB_DATABASES: ${WB_DATABASES:?WB_DATABASES}
+    volumes:
+      - ../config/postgres/db-init.sh:/workbase/db-init.sh:ro,z
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # Valkey — Redis 프로토콜·Streams·AUTH 호환(BSD-3). 서비스 간 이벤트(Redis Streams)·게이트웨이 rate limit·협업 ticket.
+  valkey:
+    <<: *service
+    image: ${VALKEY_IMAGE:?VALKEY_IMAGE}
+    mem_limit: ${VALKEY_MEM_LIMIT:-256m}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD}
+    command:
+      - sh
+      - -c
+      - ': "$${REDIS_PASSWORD:?}"; exec valkey-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      # REDISCLI_AUTH: 명령 인수에 비밀번호를 남기지 않는다(valkey-cli가 그대로 지원 — 실측).
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" valkey-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    <<: *service
+    image: ${MINIO_IMAGE:?MINIO_IMAGE}
+    mem_limit: ${MINIO_MEM_LIMIT:-384m}
+    # API(:9000)는 내부망 전용. 콘솔(:9001)은 호스트에 게시하지 않는다(운영 문서: SSH 터널).
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD}
+      MINIO_API_STALE_UPLOADS_EXPIRY: ${MINIO_API_STALE_UPLOADS_EXPIRY:-168h}
+      MINIO_BROWSER_REDIRECT: "false"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  # 버킷을 멱등하게 만든다 — 앱이 버킷 생성 권한을 갖지 않게 분리. 버킷 목록은 선택 제품에서 파생(WB_BUCKETS).
+  minio-init:
+    <<: *oneshot
+    image: ${MC_IMAGE:?MC_IMAGE}
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" >/dev/null
+        for b in $$(echo "$${WB_BUCKETS}" | tr ',' ' '); do mc mb --ignore-existing "local/$${b}"; done
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD}
+      WB_BUCKETS: ${WB_BUCKETS:?WB_BUCKETS}
+
+  # Keycloak — workbase-keycloak 이미지(운영 모드 `start --optimized`, 경로 /auth, 테마 포함). start-dev 경로가 없다.
+  # 공개 주소(KC_HOSTNAME = <공개 URL>/auth)를 고정한다 — 토큰 iss가 요청 호스트와 무관하게 항상 같아야
+  # 내부 백채널(http://keycloak:8080, auth-server 수동 ClientRegistration·split-horizon)이 거부되지 않는다.
+  keycloak:
+    <<: *service
+    image: ${KEYCLOAK_IMAGE:?KEYCLOAK_IMAGE}
+    mem_limit: ${KEYCLOAK_MEM_LIMIT:-768m}
+    command: ["start", "--optimized", "--import-realm"]
+    environment:
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: workbase
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      KC_HOSTNAME: ${KC_HOSTNAME:?KC_HOSTNAME}
+      KC_HTTP_ENABLED: "true"
+      # TLS는 web이 종단한다. X-Forwarded-*는 web만 붙인다(Keycloak은 호스트에 게시하지 않는다).
+      KC_PROXY_HEADERS: xforwarded
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USERNAME:?KC_ADMIN_USERNAME}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:?KC_ADMIN_PASSWORD}
+      # 힙: 이미지 기본(70%)은 768m 상한에서 비힙 여유가 모자라 55%로.
+      JAVA_OPTS_KC_HEAP: ${KC_JAVA_OPTS_HEAP:--XX:MaxRAMPercentage=55 -XX:MinRAMPercentage=55 -XX:InitialRAMPercentage=25}
+      # realm import(realm이 없을 때만)가 아래 값을 ${…} 자리에 넣는다 — 렌더된 realm 파일에는 비밀값이 없다.
+      PLATFORM_PUBLIC_URL: ${PLATFORM_PUBLIC_URL:?PLATFORM_PUBLIC_URL}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?OIDC_CLIENT_SECRET}
+      KC_ADMIN_CLIENT_SECRET: ${KC_ADMIN_CLIENT_SECRET:?KC_ADMIN_CLIENT_SECRET}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+    volumes:
+      - ${WB_REALM_FILE:?WB_REALM_FILE}:/opt/keycloak/data/import/realm.json:ro,z
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+    healthcheck:
+      # 관리 포트(9000)의 /health/ready(이미지 빌드 때 관리 경로를 /로 고정). curl이 없어 bash /dev/tcp.
+      test: ['CMD-SHELL', 'exec 3<>/dev/tcp/127.0.0.1/9000; echo -e "GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; grep -q "200 OK" <&3']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  eureka:
+    <<: *service
+    image: ${EUREKA_IMAGE:?EUREKA_IMAGE}
+    labels:
+      platform.metrics.port: "8761"
+    mem_limit: ${EUREKA_MEM_LIMIT:-384m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8761'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  gateway:
+    <<: *service
+    image: ${GATEWAY_IMAGE:?GATEWAY_IMAGE}
+    labels:
+      platform.metrics.port: "8000"
+    mem_limit: ${GATEWAY_MEM_LIMIT:-640m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      EUREKA_URI: http://eureka:8761/eureka
+      REDIS_HOST: valkey
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD}
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      ORG_SERVICE_URI: http://org-service:9130
+      ALM_SERVICE_URI: http://alm-backend:9120
+      # 통합 검색 스위치 하나 — 게이트웨이가 라우트 대상·헬스 행을 파생한다. SEARCH_SERVICE_URI는 넣지 않는다(스위치 무력화 금지).
+      SEARCH_MODE: ${SEARCH_MODE:-lite}
+      COLLABORATION_SERVICE_URI: ws://collaboration-service:9150
+      COLLABORATION_SERVICE_HTTP_URI: http://collaboration-service:9150
+      AUTH_SERVER_BASE_URI: http://auth-server:9000
+      # PAT 교환 전용 값(N5 분리 변수). env 이름은 소스와 같다.
+      AGENT_INTERNAL_SECRET: ${AUTH_PAT_EXCHANGE_SECRET:?AUTH_PAT_EXCHANGE_SECRET}
+      AGENT_SERVICE_URI: http://agent-service:9160
+      MIGRATION_SERVICE_URI: http://migration-service:9170
+      # 설치 제품 — /api/platform/features.products로 화면에 알린다(WORKBASE_PRODUCTS에서 파생).
+      PLATFORM_PRODUCTS: ${PLATFORM_PRODUCTS:?PLATFORM_PRODUCTS}
+      # X-Forwarded-*를 web(고정 IP) 한 곳에서만 믿는다(정규식 원문, CLI 파생).
+      GATEWAY_TRUSTED_PROXIES: ${GATEWAY_TRUSTED_PROXIES:?GATEWAY_TRUSTED_PROXIES}
+    # 제품 서비스는 의도적으로 depends_on에 없다 — 다운스트림 부재는 라우트 단위 5xx로 격리된다.
+    depends_on:
+      eureka: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
+  auth-server:
+    <<: *service
+    image: ${AUTH_IMAGE:?AUTH_IMAGE}
+    labels:
+      platform.metrics.port: "9000"
+    mem_limit: ${AUTH_MEM_LIMIT:-512m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      AUTH_DB_URL: jdbc:postgresql://postgres:5432/authdb
+      AUTH_DB_USERNAME: workbase
+      AUTH_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      EUREKA_URI: http://eureka:8761/eureka
+      # split-horizon: 백채널은 내부 주소, 브라우저·iss 검증은 공개 주소(둘 다 CLI가 realm 이름과 함께 파생).
+      KEYCLOAK_ISSUER_URI: ${KEYCLOAK_ISSUER_URI:?KEYCLOAK_ISSUER_URI}
+      KEYCLOAK_FRONT_ISSUER: ${KEYCLOAK_FRONT_ISSUER:?KEYCLOAK_FRONT_ISSUER}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?OIDC_CLIENT_SECRET}
+      # 기본 비밀값이면 기동 거부 — 설치기가 처음부터 강한 값을 만들므로 과도기 warn이 필요 없다.
+      PLATFORM_DEFAULT_SECRETS_POLICY: enforce
+      FRONTEND_URL: ${FRONTEND_URL:?FRONTEND_URL}
+      COOKIE_SECURE: ${COOKIE_SECURE:?COOKIE_SECURE}
+      PLATFORM_JWK_PATH: /data/auth-jwk.json
+      PLATFORM_ISSUER: http://localhost:9000
+      PLATFORM_AUDIENCE: platform-api
+      AGENT_INTERNAL_SECRET: ${AGENT_INTERNAL_SECRET:?AGENT_INTERNAL_SECRET}
+      AUTH_PAT_EXCHANGE_SECRET: ${AUTH_PAT_EXCHANGE_SECRET:?AUTH_PAT_EXCHANGE_SECRET}
+      AUTH_AGENT_ADMIN_SECRET: ${AUTH_AGENT_ADMIN_SECRET:?AUTH_AGENT_ADMIN_SECRET}
+      ORG_SERVICE_URI: http://org-service:9130
+      ORG_INTERNAL_TOKEN: ${ORG_INTERNAL_TOKEN:?ORG_INTERNAL_TOKEN}
+      ORG_IDENTITY_TOKEN: ${ORG_IDENTITY_TOKEN:?ORG_IDENTITY_TOKEN}
+      AUTH_ACCOUNT_SYNC_TOKEN: ${AUTH_ACCOUNT_SYNC_TOKEN:?AUTH_ACCOUNT_SYNC_TOKEN}
+      KC_ADMIN_CLIENT_ID: platform-admin
+      KC_ADMIN_CLIENT_SECRET: ${KC_ADMIN_CLIENT_SECRET:?KC_ADMIN_CLIENT_SECRET}
+    volumes:
+      # JWK 서명 키 — 잃으면 발급 토큰 전부 무효. 백업 필수(M3 workbase backup).
+      - auth-jwk:/data
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+      keycloak: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s
+
+  # REST :9130(게이트웨이 DNS 직결) + gRPC :9131(내부). 권한·구성원 상태의 정본.
+  org-service:
+    <<: *service
+    image: ${ORG_IMAGE:?ORG_IMAGE}
+    labels:
+      platform.metrics.port: "9130"
+    mem_limit: ${ORG_MEM_LIMIT:-640m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      PLATFORM_GRPC_TOKEN: ${PLATFORM_GRPC_TOKEN:?PLATFORM_GRPC_TOKEN}
+      # monitor로 시작 → 경고 0 확인 → enforce(workbase grpc enforce). 빈 토큰 enforce는 비밀값 가드가 막는다.
+      PLATFORM_GRPC_AUTH_MODE: ${PLATFORM_GRPC_AUTH_MODE:-monitor}
+      ORG_DB_URL: jdbc:postgresql://postgres:5432/orgdb
+      ORG_DB_USERNAME: workbase
+      ORG_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      # 첫 관리자 auth 사용자 id — 비면 아무에게도 부여하지 않는다. `workbase admin bootstrap`이 채운다.
+      PLATFORM_BOOTSTRAP_ADMIN_ID: ${PLATFORM_BOOTSTRAP_ADMIN_ID:-}
+      AUTH_SERVICE_URI: http://auth-server:9000
+      PLATFORM_ISSUER: http://localhost:9000
+      PLATFORM_AUDIENCE: platform-api
+      ORG_S3_ENABLED: "true"
+      ORG_S3_ENDPOINT: http://minio:9000
+      ORG_S3_BUCKET: member-avatars
+      ORG_S3_REGION: us-east-1
+      ORG_S3_PATH_STYLE_ACCESS: "true"
+      ORG_S3_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER}
+      ORG_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD}
+      ORG_INTERNAL_TOKEN: ${ORG_INTERNAL_TOKEN:?ORG_INTERNAL_TOKEN}
+      ORG_IDENTITY_TOKEN: ${ORG_IDENTITY_TOKEN:?ORG_IDENTITY_TOKEN}
+      ORG_MAIL_TOKEN: ${ORG_MAIL_TOKEN:?ORG_MAIL_TOKEN}
+      ORG_AGENT_TOKEN: ${ORG_AGENT_TOKEN:?ORG_AGENT_TOKEN}
+      AUTH_ACCOUNT_SYNC_TOKEN: ${AUTH_ACCOUNT_SYNC_TOKEN:?AUTH_ACCOUNT_SYNC_TOKEN}
+      KEYCLOAK_ISSUER_URI: ${KEYCLOAK_ISSUER_URI:?KEYCLOAK_ISSUER_URI}
+      KC_ADMIN_CLIENT_ID: platform-admin
+      KC_ADMIN_CLIENT_SECRET: ${KC_ADMIN_CLIENT_SECRET:?KC_ADMIN_CLIENT_SECRET}
+      PLATFORM_ORG_INVITATION_BASE_URL: ${PLATFORM_PUBLIC_URL:?PLATFORM_PUBLIC_URL}
+      ORG_INVITATION_RESOURCE_ADMIN: ${ORG_INVITATION_RESOURCE_ADMIN:-false}
+      ORG_INVITATION_ALLOWED_DOMAINS: ${ORG_INVITATION_ALLOWED_DOMAINS:-}
+      ORG_INVITATION_REQUIRE_VERIFIED_EMAIL: ${ORG_INVITATION_REQUIRE_VERIFIED_EMAIL:-true}
+      # 플랫폼 메일 허브 — 발송은 org-service 한 곳. MAIL_SEED_*는 관리 화면 설정이 아직 없을 때 심는 최초값.
+      MAIL_MODE: ${MAIL_MODE:-none}
+      MAIL_SEED_ENABLED: ${MAIL_SEED_ENABLED:-false}
+      MAIL_SEED_HOST: ${MAIL_SEED_HOST:-}
+      MAIL_SEED_PORT: ${MAIL_SEED_PORT:-587}
+      MAIL_SEED_USERNAME: ${MAIL_SEED_USERNAME:-}
+      MAIL_SEED_PASSWORD: ${MAIL_SEED_PASSWORD:-}
+      MAIL_SEED_TLS: ${MAIL_SEED_TLS:-STARTTLS}
+      MAIL_SEED_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:-}
+      MAIL_SEED_FROM_NAME: ${MAIL_FROM_NAME:-}
+      ORG_SETTINGS_ENC_KEY: ${ORG_SETTINGS_ENC_KEY:?ORG_SETTINGS_ENC_KEY}
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+      minio: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9130'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s
+
+  # web — nginx + 프론트 dist 내장(workbase-web 이미지). 사용자 진입점은 여기 하나.
+  # 런타임 설정(재빌드 없이 고객별): 도메인·TLS 모드·제품 게이팅·관리 대역. 엔트리포인트가 nginx 설정을 렌더하고
+  # `nginx -t`가 실패하면 기동하지 않는다. 미설치 제품 경로는 정적·API 모두 404.
+  web:
+    <<: *service
+    image: ${WEB_IMAGE:?WEB_IMAGE}
+    mem_limit: ${WEB_MEM_LIMIT:-128m}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${WB_HTTPS_PUBLISH:?WB_HTTPS_PUBLISH}:443"
+    environment:
+      WB_DOMAIN: ${WORKBASE_DOMAIN:?WORKBASE_DOMAIN}
+      WB_TLS_MODE: ${TLS_MODE:?TLS_MODE}
+      WB_PRODUCTS: ${WB_PRODUCTS:?WB_PRODUCTS}
+      WB_OPTIONS: ${WB_OPTIONS:-}
+      WB_ADMIN_ALLOW_CIDRS: ${ADMIN_ALLOW_CIDRS:?ADMIN_ALLOW_CIDRS}
+      WB_TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      WB_HSTS: ${HSTS:-off}
+      WB_HTTPS_PORT: ${HTTPS_PORT:-443}
+    volumes:
+      - ${WB_TLS_DIR:?WB_TLS_DIR}:/etc/workbase/tls:ro,z
+    networks:
+      default:
+        ipv4_address: ${WB_WEB_IP:?WB_WEB_IP}
+    depends_on:
+      gateway: { condition: service_started }
+      keycloak: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/__nginx_health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  db:
+  valkey-data:
+  minio-data:
+  auth-jwk:

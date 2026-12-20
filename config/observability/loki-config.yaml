@@ -1,0 +1,50 @@
+# Loki 설정 — 이미지 기본(/etc/loki/local-config.yaml, grafana/loki:3.1.1)과 같은 단일 노드·파일시스템 구성에
+# 보존 정책·컴팩터·사용 통계 끄기를 더했다(2026-10-18 검수 O-12). 저장 경로(/loki/chunks·index)는 기본과 같아
+# 볼륨(workbase_loki)의 로그를 그대로 읽는다.
+#
+# -config.expand-env=true(compose command)라 ${VAR:-기본값}을 쓴다. 보존 기간은 LOKI_RETENTION_PERIOD(기본 720h = 30일).
+# 보존이 없으면 로그 볼륨이 끝없이 자라 디스크가 차고, 디스크가 차면 Postgres를 포함한 전체가 멈춘다.
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2020-10-24
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: ${LOKI_RETENTION_PERIOD:-720h}
+
+# 보존 삭제는 컴팩터가 한다(retention_enabled). 삭제 요청 저장소는 같은 파일시스템.
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  delete_request_store: filesystem
+
+ruler:
+  alertmanager_url: http://localhost:9093
+
+# 온프렘·폐쇄망 제품 — 외부(stats.grafana.org)로 사용 통계를 보내지 않는다(이미지 기본은 켜짐).
+analytics:
+  reporting_enabled: false

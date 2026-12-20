@@ -1,0 +1,63 @@
+# WorkTrack(ALM) — profile `alm`. alm-backend REST :9120 + gRPC :9121.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  alm-backend:
+    <<: *service
+    profiles: ["alm"]
+    image: ${ALM_IMAGE:?ALM_IMAGE}
+    labels:
+      platform.metrics.port: "9120"
+    mem_limit: ${ALM_MEM_LIMIT:-768m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      PLATFORM_GRPC_TOKEN: ${PLATFORM_GRPC_TOKEN:?PLATFORM_GRPC_TOKEN}
+      ALM_DB_URL: jdbc:postgresql://postgres:5432/almdb
+      ALM_DB_USERNAME: workbase
+      ALM_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD}
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      PLATFORM_ISSUER: http://localhost:9000
+      PLATFORM_AUDIENCE: platform-api
+      REDIS_HOST: valkey
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD}
+      ORG_GRPC_HOST: org-service
+      ALM_S3_ENABLED: "true"
+      ALM_S3_ENDPOINT: http://minio:9000
+      ALM_S3_BUCKET: alm-attachments
+      ALM_S3_REGION: us-east-1
+      ALM_S3_PATH_STYLE_ACCESS: "true"
+      ALM_S3_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER}
+      ALM_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD}
+      ORG_INTERNAL_URI: http://org-service:9130
+      ORG_INTERNAL_TOKEN: ${ORG_MAIL_TOKEN:?ORG_MAIL_TOKEN}
+      ALM_PUBLIC_URL: ${ALM_PUBLIC_URL:?ALM_PUBLIC_URL}
+      ALM_SETTINGS_ENC_KEY: ${ALM_SETTINGS_ENC_KEY:?ALM_SETTINGS_ENC_KEY}
+      ALM_WEBHOOK_PUBLIC_URL: ${ALM_WEBHOOK_PUBLIC_URL:-}
+      # 폐쇄망 기본은 polling(웹훅은 외부 Git이 이 서버에 닿아야 한다).
+      ALM_SCM_SYNC: ${ALM_SCM_SYNC:-polling}
+      ALM_SCM_POLL_INTERVAL: ${ALM_SCM_POLL_INTERVAL:-5m}
+      ALM_TRASH_RETENTION_DAYS: ${ALM_TRASH_RETENTION_DAYS:-60}
+    depends_on:
+      postgres: { condition: service_healthy }
+      db-init: { condition: service_completed_successfully }
+      valkey: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9120'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s

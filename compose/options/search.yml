@@ -1,0 +1,77 @@
+# 옵션: 통합 검색 — SEARCH_MODE 스위치 하나(workbase.env). CLI가 프로필을 파생한다:
+#   lite       → 컨테이너 없음(게이트웨이가 /api/search/**를 위키 라이트 검색으로)
+#   opensearch → profile search + search-engine (search-service + workbase-opensearch)
+#   external   → profile search만 (search-service가 고객 클러스터 OPENSEARCH_URI를 본다)
+# search-service는 위키만 색인한다(ALM 통합 검색은 없다) — wiki 없이 켜면 CLI가 막는다.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  logging: *default-logging
+x-java-opts: &java-opts "${PLATFORM_JAVA_OPTS:--XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError}"
+x-http-slo: &http-slo "${PLATFORM_HTTP_SLO:-50ms,100ms,200ms,300ms,500ms,1s,2s,5s}"
+
+services:
+  # 내부망 전용 — 보안 플러그인이 꺼져 있으므로 호스트에 게시하지 않는다.
+  opensearch:
+    <<: *service
+    profiles: ["search-engine"]
+    image: ${OPENSEARCH_IMAGE:?OPENSEARCH_IMAGE}
+    mem_limit: ${OPENSEARCH_MEM_LIMIT:-1536m}
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: ${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      # 단일 노드라 replica가 배정되지 않아 yellow가 정상이다.
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  search-service:
+    <<: *service
+    profiles: ["search"]
+    image: ${SEARCH_IMAGE:?SEARCH_IMAGE}
+    labels:
+      platform.metrics.port: "9140"
+    mem_limit: ${SEARCH_MEM_LIMIT:-448m}
+    environment:
+      JAVA_TOOL_OPTIONS: *java-opts
+      MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS: *http-slo
+      SPRING_PROFILES_ACTIVE: docker
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+      PLATFORM_GRPC_TOKEN: ${PLATFORM_GRPC_TOKEN:?PLATFORM_GRPC_TOKEN}
+      AUTH_JWKS_URI: http://auth-server:9000/.well-known/jwks.json
+      PLATFORM_ISSUER: http://localhost:9000
+      PLATFORM_AUDIENCE: platform-api
+      REDIS_HOST: valkey
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD}
+      OPENSEARCH_URI: ${OPENSEARCH_URI:-http://opensearch:9200}
+      ORG_GRPC_HOST: org-service
+      WIKI_GRPC_HOST: wiki-backend
+    depends_on:
+      valkey: { condition: service_healthy }
+      # external 모드에서는 opensearch가 활성 프로필에 없다 — required: false로 그때만 건너뛴다.
+      opensearch: { condition: service_healthy, required: false }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9140'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 40s
+
+volumes:
+  opensearch-data:

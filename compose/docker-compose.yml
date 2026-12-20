@@ -1,0 +1,29 @@
+# WorkBase 온프렘 — 최상위 compose. 직접 부르지 말고 `workbase` CLI를 쓴다(올바른 env-file 3개·프로젝트 이름을 붙인다):
+#   docker compose -p workbase -f compose/docker-compose.yml \
+#     --env-file /etc/workbase/workbase.env --env-file /etc/workbase/secrets.env --env-file /var/lib/workbase/run/derived.env <cmd>
+#
+# 구조: 코어(profile 없음) + 제품(profile = 제품 키) + 옵션(profile). 켜고 끄는 스위치는 workbase.env의
+# WORKBASE_PRODUCTS·SEARCH_MODE·MAIL_MODE·OBSERVABILITY·DOCS 다섯 개뿐이고, COMPOSE_PROFILES는 CLI가 파생한다(derived.env).
+# 이미지 태그 리터럴은 없다 — 전부 ${<KEY>_IMAGE}(versions.lock → derived.env).
+# 호스트에 게시하는 포트는 web의 80/443(MAIL_MODE=full이면 메일 포트)뿐이다.
+name: workbase
+
+include:
+  - core.yml
+  - wiki.yml
+  - alm.yml
+  - board.yml
+  - agent.yml
+  - options/search.yml
+  - options/mail.yml
+  - options/obs.yml
+  - options/docs.yml
+
+# 내부망 하나. 서브넷을 고정해 web(.10) 주소를 알 수 있게 하고, 게이트웨이 trusted-proxies를 그 한 주소로 좁힌다
+# (도커 기본 주소 풀 가정에 기대지 않는다 — 사내망 충돌로 풀을 10.x로 바꾼 호스트에서도 OIDC redirect_uri가 깨지지 않게).
+# 네트워크 이름은 workbase_default — Alloy 메트릭 수집 규칙(.+_default)이 이 이름을 본다.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${WORKBASE_SUBNET:?WORKBASE_SUBNET}

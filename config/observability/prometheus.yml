@@ -1,0 +1,15 @@
+# Prometheus — 메트릭 저장소 전용 설정. 서비스 스크레이프는 여기서 하지 않는다:
+# Alloy(config.alloy)가 도커 라벨 `platform.metrics.port`로 대상을 찾아 긁고 remote-write로 넣는다
+# (compose `--web.enable-remote-write-receiver`). 대상 목록을 여기와 compose에 이중으로 두지 않기 위해서다.
+# 보존 기간·용량은 compose command(PROMETHEUS_RETENTION·PROMETHEUS_RETENTION_SIZE)가 정한다.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # 저장소 자신의 상태(수집량·TSDB 크기)만 직접 긁는다.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+        labels:
+          service: prometheus
