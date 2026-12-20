@@ -43,6 +43,34 @@ _dr_tls_chain() {
   fi
 }
 
+# 화면 포함 여부는 태그가 아니라 실제로 돌고 있는 web 컨테이너의 이미지로 판정한다(P2-07).
+# 증거를 못 얻으면(컨테이너·이미지 조회 실패, 라벨 없음) 인수 스모크는 실패.
+_dr_web_ui() {
+  local acceptance="${1:-0}"
+  local web_cid2 run_img tag_img missing_ui="" ui_err=""
+  web_cid2="$(wb_compose ps -q web 2>/dev/null | head -n 1)" || web_cid2=""
+  if [[ -z "$web_cid2" ]]; then ui_err="web 컨테이너를 찾지 못했습니다"
+  elif ! run_img="$(docker inspect -f '{{.Image}}' "$web_cid2" 2>/dev/null)" || [[ -z "$run_img" ]]; then ui_err="web 컨테이너 이미지를 조회하지 못했습니다"
+  elif ! missing_ui="$(docker image inspect -f '{{index .Config.Labels "io.workbase.missing-ui"}}' "$run_img" 2>/dev/null)" || [[ -z "$missing_ui" ]]; then
+    ui_err="실행 중 web 이미지에 화면 포함 라벨(io.workbase.missing-ui)이 없습니다"
+  fi
+  if [[ -n "$ui_err" ]]; then
+    if [[ "$acceptance" == 1 ]]; then _dr_fail "화면 포함 여부를 판정하지 못했습니다: ${ui_err}"; else _dr_warn "화면 포함 여부를 판정하지 못했습니다: ${ui_err}"; fi
+  else
+    tag_img="$(docker image inspect -f '{{.Id}}' "$(wb_env_get "$WB_DERIVED_FILE" WEB_IMAGE)" 2>/dev/null || true)"
+    if [[ "$tag_img" != "$run_img" ]]; then
+      _dr_warn "web 컨테이너가 최신 web 이미지가 아닙니다(이미지를 다시 만든 뒤 재생성 안 함) — workbase up"
+    fi
+    if [[ "$missing_ui" != none ]]; then
+      # 인수 스모크는 화면 누락을 실패로 본다 — --allow-missing-ui로 명시한 실행만 경고로 내린다.
+      if [[ "$acceptance" == 1 && "${WB_ALLOW_MISSING_UI:-0}" != 1 ]]; then _dr_fail "실행 중 web에 화면 dist가 빠져 있습니다: ${missing_ui}(S2)"
+      else _dr_warn "실행 중 web에 화면 dist가 빠져 있습니다: ${missing_ui}(S2)"; fi
+    else
+      _dr_ok "실행 중 web 이미지에 화면 포함"
+    fi
+  fi
+}
+
 wb_doctor() {
   local acceptance="${1:-0}" products public realm code body p path svc states rc
   WB_DR_FAIL=0; WB_DR_WARN=0; WB_DR_INSECURE=0
@@ -151,6 +179,8 @@ wb_doctor() {
   local eff
   if eff="$(wb_grpc_effective_mode org-service 2>/dev/null)"; then
     [[ "$eff" == "${gmode^^}" ]] && _dr_ok "org-service gRPC 검사 모드 ${eff}(설정과 같음)" || _dr_fail "org-service gRPC 검사 모드 ${eff} ≠ 설정 ${gmode}"
+  elif [[ "$acceptance" == 1 ]]; then
+    _dr_fail "org-service 기동 로그에서 gRPC 검사 모드를 확인하지 못했습니다(로그 회전이면 'workbase restart org-service' 후 다시)"
   else
     _dr_warn "org-service 기동 로그에서 gRPC 검사 모드를 확인하지 못했습니다"
   fi
@@ -172,13 +202,7 @@ wb_doctor() {
   fi
 
   # 8) 화면 dist 누락(S2) 표시
-  local missing_ui
-  missing_ui="$(docker image inspect -f '{{index .Config.Labels "io.workbase.missing-ui"}}' "$(wb_env_get "$WB_DERIVED_FILE" WEB_IMAGE)" 2>/dev/null || true)"
-  if [[ -n "$missing_ui" && "$missing_ui" != none ]]; then
-    # 인수 스모크는 화면 누락을 실패로 본다 — --allow-missing-ui로 명시한 실행만 경고로 내린다(P2-07).
-    if [[ "$acceptance" == 1 && "${WB_ALLOW_MISSING_UI:-0}" != 1 ]]; then _dr_fail "web 이미지에 화면 dist가 빠져 있습니다: ${missing_ui}(S2)"
-    else _dr_warn "web 이미지에 화면 dist가 빠져 있습니다: ${missing_ui}(S2)"; fi
-  fi
+  _dr_web_ui "$acceptance"
 
   printf '\n' >&2
   if (( WB_DR_FAIL > 0 )); then wb_err "doctor: 실패 ${WB_DR_FAIL}건, 경고 ${WB_DR_WARN}건"; return 1; fi

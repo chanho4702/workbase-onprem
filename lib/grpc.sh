@@ -85,15 +85,19 @@ _wb_grpc_apply() {
   wb_derive || return 1
   wb_compose_check || return 1
   wb_compose up -d --no-build --pull never --no-deps --force-recreate org-service >/dev/null || { wb_err "org-service 재생성 실패"; return 1; }
-  wb_wait_healthy 300 || return 1
+  WB_STATE_SCOPE=org-service wb_wait_healthy 300 || return 1   # 재생성한 org-service만 — 무관한 서비스로 전환을 되돌리지 않게
 }
 
 # 창(window, 초) 동안 경고가 0인지 본다. 조회 실패도 실패.
 wb_grpc_check() {
   local window="${1:-120}" n svc mode
+  # 경고 0은 검사가 실제로 켜져 있을 때만 의미가 있다 — OFF는 호출을 보지 않으므로 경고가 생길 수 없다.
   while read -r svc; do
     mode="$(wb_grpc_effective_mode "$svc")" || return 1
-    wb_dim "${svc}: gRPC 검사 모드 ${mode}"
+    case "$mode" in
+      MONITOR|ENFORCE) wb_dim "${svc}: gRPC 검사 모드 ${mode}" ;;
+      *) wb_err "${svc}: gRPC 검사 모드가 ${mode}입니다 — 검사가 꺼져 있어 경고 0을 믿을 수 없습니다(monitor로 먼저: workbase grpc monitor)."; return 1 ;;
+    esac
   done < <(wb_grpc_servers)
   wb_info "gRPC 토큰 경고를 ${window}초 동안 관찰합니다…"
   sleep "$window"

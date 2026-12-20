@@ -297,12 +297,18 @@ SMOKE=ok
 "$CLI" doctor --acceptance || SMOKE=fail
 
 # ── 10) gRPC monitor → enforce ───────────────────────────────────────
-# GRPC_RESULT: enforced | already | declined | skipped | warnings | failed. --grpc-enforce(또는 --yes)를 줬는데 enforced가
+# GRPC_RESULT: enforced | already(실효 ENFORCE 확인) | unverified | declined | skipped | warnings | failed. --grpc-enforce(또는 --yes)를 줬는데 enforced가
 # 아니면 설치는 실패(종료 코드 1)로 끝난다 — 요청한 보안 상태에 도달하지 못한 설치를 완료로 보고하지 않는다(P1-04).
 GRPC_MODE="$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_GRPC_AUTH_MODE)"
 GRPC_RESULT=skipped
 if [[ "$GRPC_MODE" == enforce ]]; then
-  GRPC_RESULT=already
+  # 설정값만으로 "이미 enforce"라 하지 않는다 — org-service 기동 로그의 실제 모드가 ENFORCE여야 한다.
+  if [[ "$(wb_grpc_effective_mode org-service 2>/dev/null || true)" == ENFORCE ]]; then
+    GRPC_RESULT=already
+  else
+    GRPC_RESULT=unverified
+    wb_err "PLATFORM_GRPC_AUTH_MODE=enforce지만 org-service가 ENFORCE로 기동했는지 확인하지 못했습니다 — 'workbase restart org-service' 후 'workbase doctor'."
+  fi
 elif [[ "$SMOKE" == ok && "$A_GRPC" != no ]]; then
   wb_step "서비스 간 gRPC 토큰 — monitor 경고 확인"
   if wb_grpc_check 120; then

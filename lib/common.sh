@@ -90,18 +90,19 @@ wb_env_has() {
 # wb_env_set <파일> <키> <값> — 있으면 그 줄을 바꾸고 없으면 끝에 붙인다. 권한은 유지한다(새 파일은 umask 077).
 wb_env_set() {
   local file="$1" key="$2" val="$3" tmp
-  if [[ "$val" == *$'\n'* ]]; then wb_die "${key}: 값에 줄바꿈을 넣을 수 없습니다"; fi
-  if [[ ! -f "$file" ]]; then (umask 077; : >"$file"); fi
-  tmp="$(mktemp "${file}.XXXXXX")"
+  if [[ "$val" == *$'\n'* ]]; then wb_err "${key}: 값에 줄바꿈을 넣을 수 없습니다"; return 1; fi
+  # 호출부가 `|| …` 문맥이면 errexit가 꺼지므로 단계마다 실패를 돌려준다(쓰다 만 파일로 교체하지 않음).
+  if [[ ! -f "$file" ]]; then (umask 077; : >"$file") || return 1; fi
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
   if grep -qE "^${key}=" "$file"; then
     # 값은 ENVIRON으로 넘긴다 — awk -v는 역슬래시를 해석해 정규식 값(GATEWAY_TRUSTED_PROXIES 등)을 망가뜨린다.
-    K="$key" V="$val" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next } { print }' "$file" >"$tmp"
+    K="$key" V="$val" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next } { print }' "$file" >"$tmp" \
+      || { rm -f "$tmp"; return 1; }
   else
-    cat "$file" >"$tmp"
-    printf '%s=%s\n' "$key" "$val" >>"$tmp"
+    { cat "$file" >"$tmp" && printf '%s=%s\n' "$key" "$val" >>"$tmp"; } || { rm -f "$tmp"; return 1; }
   fi
-  chmod --reference="$file" "$tmp" 2>/dev/null || chmod 600 "$tmp"
-  mv -f "$tmp" "$file"
+  chmod --reference="$file" "$tmp" 2>/dev/null || chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
 
 # 파일 하나를 셸 변수로 읽지 않고(평가 금지) 키만 내보낸다.

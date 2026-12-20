@@ -3,21 +3,24 @@
 # 순서: workbase.env(사람) → secrets.env(생성) → derived.env(파생). 뒤가 이긴다 — 파생값을 사람이 덮을 수 없다.
 #
 # 환경 격리(P1-01): Compose 보간은 호출 셸의 환경변수를 env 파일보다 우선한다. 셸에 COMPOSE_PROFILES·WEB_IMAGE·
-# PLATFORM_GRPC_TOKEN 같은 값이 남아 있으면 스위치·lock·비밀값을 조용히 덮는다. 그래서 compose는 `env -i`로
-# 도커 접속에 필요한 변수만 남긴 환경에서 실행하고, 렌더 결과를 기대 모델과 대조한다(wb_compose_verify_model).
+# PLATFORM_GRPC_TOKEN 같은 값이 남아 있으면 스위치·lock·비밀값을 조용히 덮는다. 그래서 compose는
+# 도커 접속에 필요한 변수만 남긴 환경(허용 목록 밖은 unset)에서 실행하고, 렌더 결과를 기대 모델과 대조한다(wb_compose_verify_model).
 
 # 도커 CLI가 접속·프록시에 쓰는 변수만 통과시킨다. 이 중 어느 것도 compose 파일에서 보간되지 않는다.
 WB_DOCKER_ENV_KEEP=(PATH HOME USER LANG LC_ALL TERM TMPDIR XDG_RUNTIME_DIR
   DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS_VERIFY DOCKER_API_VERSION
   HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy)
 
-# 깨끗한 환경에서 docker 실행.
+# 깨끗한 환경에서 docker 실행. 서브셸에서 허용 목록 밖의 내보낸 변수를 지우고 exec한다 —
+# 값을 `env -i NAME=값` 인수로 옮기지 않으므로 인증 프록시 URL(사용자:비밀번호) 같은 값이 프로세스 인수에 보이지 않는다.
 wb_docker_clean() {
-  local k envs=()
-  for k in "${WB_DOCKER_ENV_KEEP[@]}"; do
-    if [[ -n "${!k+x}" ]]; then envs+=("${k}=${!k}"); fi
-  done
-  env -i "${envs[@]}" docker "$@"
+  (
+    keep=" ${WB_DOCKER_ENV_KEEP[*]} "
+    while IFS= read -r v; do
+      [[ "$keep" == *" ${v} "* ]] || unset "$v" 2>/dev/null || true
+    done < <(compgen -e)
+    exec docker "$@"
+  )
 }
 
 wb_compose() {
@@ -135,12 +138,14 @@ wb_compose_states() {
 # 상태 평가 — 0: 전부 준비, 1: 실패 확정, 2: 아직 진행 중. 결과 설명은 WB_STATE_PENDING / WB_STATE_FAILED 배열.
 # 상시 서비스는 running+healthy가 레플리카 수만큼, 1회성은 exited+0만 통과. exited·dead 상시 서비스는 즉시 실패.
 # only: "oneshot"이면 1회성만 본다.
+# WB_STATE_SCOPE(공백 구분 서비스 이름)가 있으면 그 서비스만 본다 — 부분 기동(up <서비스>)·재생성용.
 wb_evaluate_states() {
   local states="$1" only="${2:-}" svc reps kind s st h ec ok done_ok
   WB_STATE_PENDING=(); WB_STATE_FAILED=()
   while read -r svc reps kind; do
     [[ -z "$svc" ]] && continue
     [[ -n "$only" && "$kind" != "$only" ]] && continue
+    [[ -n "${WB_STATE_SCOPE:-}" && " ${WB_STATE_SCOPE} " != *" ${svc} "* ]] && continue
     ok=0; done_ok=0
     local seen=0
     while IFS='|' read -r s st h ec; do
@@ -199,6 +204,30 @@ wb_check_oneshots() {
     *) wb_err "1회성 작업이 끝나지 않았거나 컨테이너가 없습니다: ${WB_STATE_PENDING[*]}" ;;
   esac
   return 1
+}
+
+# 서비스들과 그 depends_on 전이 폐포(렌더된 compose 기준). `up <서비스>`가 실제로 띄우는 집합과 같다.
+wb_service_closure() {
+  local yaml graph out next s
+  yaml="$(wb_compose config 2>/dev/null)" || { wb_err "compose 렌더 실패(의존 관계 계산)"; return 1; }
+  # "서비스 의존" 쌍 — 정규화된 config 출력: 서비스 2칸, depends_on 4칸, 의존 대상 6칸 들여쓰기.
+  graph="$(printf '%s\n' "$yaml" | awk '
+    /^services:/ {in_s=1; next}
+    in_s && /^[^ ]/ {in_s=0}
+    in_s && /^  [A-Za-z0-9._-]+:$/ {svc=$1; sub(":","",svc); dep=0; next}
+    in_s && /^    depends_on:/ {dep=1; next}
+    in_s && dep && /^      [A-Za-z0-9._-]+:$/ {d=$1; sub(":","",d); print svc, d; next}
+    in_s && /^    [^ ]/ {dep=0}')"
+  out=" $* "
+  while :; do
+    next="$out"
+    for s in $out; do
+      while read -r a b; do [[ "$a" == "$s" && "$next" != *" ${b} "* ]] && next+="${b} "; done <<<"$graph"
+    done
+    [[ "$next" == "$out" ]] && break
+    out="$next"
+  done
+  printf '%s' "${out# }"
 }
 
 # 명시한 서비스 이름이 이 설치의 활성 서비스인가(P2-09 — 비활성 프로필 서비스를 이름으로 띄우지 않는다).

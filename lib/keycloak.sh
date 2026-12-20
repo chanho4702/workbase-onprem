@@ -80,7 +80,7 @@ _wb_write_secret_file() {
 # 비밀번호 전달: --password-file(600, 계정 변경 전에 먼저 씀) 또는 제어 터미널. 둘 다 없으면 아무것도 바꾸지 않고 실패.
 # 출력(stdout): 없음. 반환: 0 성공.
 wb_kc_ensure_admin() {
-  local email="$1" username="${2:-}" pwfile="${3:-}" pw out status uname
+  local email="$1" username="${2:-}" pwfile="${3:-}" pw out status uname stage="" kc_rc=0 pwset=0
   [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { wb_err "이메일 형식이 틀렸습니다: ${email}"; return 1; }
   if [[ -n "$username" ]]; then
     username="${username,,}"
@@ -92,7 +92,12 @@ wb_kc_ensure_admin() {
   fi
   # 정책: 12자 이상·사용자명/이메일 불포함 — 20자 영숫자 + 기호 하나
   pw="$(wb_gen_secret alnum24)"; pw="${pw:0:20}-Wb"
-  if [[ -n "$pwfile" ]]; then _wb_write_secret_file "$pwfile" "$pw" || return 1; fi
+  # 후보 비밀번호는 대상 파일 옆 임시 파일(600)에 먼저 쓴다 — Keycloak을 바꾸기 전에 전달 경로를 확보하되,
+  # 실제로 설정됐을 때만 대상 파일로 옮긴다(재실행 KEPT·실패 때 기존 파일을 지우거나 덮지 않는다).
+  if [[ -n "$pwfile" ]]; then
+    stage="$(dirname "$pwfile")/.$(basename "$pwfile").wb-candidate"
+    _wb_write_secret_file "$stage" "$pw" || return 1
+  fi
   out="$(WB_NEWPW="$pw" _wb_kcadm '
     R="$KCADM_REALM"; EMAIL="$WB_ARG1"; WANT_USER="$WB_ARG2"
     rows="$(kc get users -r "$R" -q "email=$EMAIL" -q exact=true --fields id,username --format csv --noquotes)"
@@ -112,30 +117,41 @@ wb_kc_ensure_admin() {
     kc update "users/$ID" -r "$R" -s enabled=true -s emailVerified=true >/dev/null
     kc add-roles -r "$R" --uid "$ID" --rolename ADMIN >/dev/null
     STATUS=KEPT
-    if ! kc get "users/$ID/credentials" -r "$R" --fields type --format csv --noquotes | grep -qx password; then
+    # 자격증명 조회 실패는 "비밀번호 없음"이 아니다 — set -e로 여기서 중단된다(기존 비밀번호를 바꾸지 않는다).
+    CREDS="$(kc get "users/$ID/credentials" -r "$R" --fields type --format csv --noquotes)"
+    if ! printf "%s\n" "$CREDS" | grep -qx password; then
       printf "{\"type\":\"password\",\"value\":\"%s\",\"temporary\":true}" "$WB_NEWPW" | kc update "users/$ID/reset-password" -r "$R" -f - >/dev/null
+      echo "PWSET"
       STATUS=PASSWORD_SET
     fi
     kc get "users/$ID/role-mappings/realm" -r "$R" --fields name --format csv --noquotes | grep -qx ADMIN || { echo "RESULT VERIFY_ROLE $UNAME"; exit 0; }
     kc get "users/$ID/credentials" -r "$R" --fields type --format csv --noquotes | grep -qx password || { echo "RESULT VERIFY_PASSWORD $UNAME"; exit 0; }
-    echo "RESULT $STATUS $UNAME"' "$email" "$username")" || out=""
+    echo "RESULT $STATUS $UNAME"' "$email" "$username")" || kc_rc=$?
+  # 비밀번호를 실제로 설정했는지는 중간 실패와 무관하게 PWSET 줄로 판단한다(설정 뒤 검증 실패에도 전달해야 한다).
+  printf '%s\n' "$out" | grep -qx PWSET && pwset=1
   out="$(printf '%s\n' "$out" | grep '^RESULT ' | tail -n 1)"
+  [[ $kc_rc == 0 ]] || out=""
   status="$(printf '%s' "$out" | awk '{print $2}')"; uname="$(printf '%s' "$out" | awk '{print $3}')"
-  case "$status" in
-    PASSWORD_SET)
-      if [[ -n "$pwfile" ]]; then
-        wb_ok "Keycloak 관리자 '${uname}' 준비 — 임시 비밀번호는 ${pwfile}(권한 600)에 있습니다. 확인 후 지우세요."
-      else
-        printf '\n  Keycloak 관리자 계정: %s\n  임시 비밀번호(한 번만 표시, 최초 로그인 때 변경): %s\n\n' "$uname" "$pw" >/dev/tty
-        wb_ok "Keycloak 관리자 '${uname}' 준비(임시 비밀번호는 터미널에 표시)"
+  if [[ $pwset == 1 ]]; then
+    # 새 임시 비밀번호가 Keycloak에 들어갔다 — 이후 단계가 실패했어도 반드시 전달한다.
+    if [[ -n "$stage" ]]; then
+      if ! mv -f "$stage" "$pwfile"; then
+        wb_err "임시 비밀번호를 설정했지만 ${pwfile}로 옮기지 못했습니다 — 비밀번호는 ${stage}(600)에 있습니다."
+        return 1
       fi
-      return 0 ;;
-    KEPT)
-      [[ -n "$pwfile" ]] && rm -f "$pwfile"
-      wb_ok "Keycloak 관리자 '${uname}'가 이미 있습니다 — ADMIN 역할을 확인했고 기존 비밀번호는 바꾸지 않았습니다."
-      return 0 ;;
-  esac
-  [[ -n "$pwfile" ]] && rm -f "$pwfile"
+      wb_ok "Keycloak 관리자 '${uname:-?}' 임시 비밀번호를 ${pwfile}(권한 600)에 썼습니다. 확인 후 지우세요."
+    else
+      printf '\n  Keycloak 관리자 계정: %s\n  임시 비밀번호(한 번만 표시, 최초 로그인 때 변경): %s\n\n' "${uname:-?}" "$pw" >/dev/tty
+      wb_ok "Keycloak 관리자 '${uname:-?}' 임시 비밀번호를 터미널에 표시했습니다"
+    fi
+    [[ "$status" == PASSWORD_SET ]] && return 0
+  else
+    [[ -n "$stage" ]] && rm -f "$stage"
+    if [[ "$status" == KEPT ]]; then
+      wb_ok "Keycloak 관리자 '${uname}'가 이미 있습니다 — ADMIN 역할을 확인했고 기존 비밀번호는 바꾸지 않았습니다${pwfile:+(기존 ${pwfile}은 그대로 둡니다)}."
+      return 0
+    fi
+  fi
   case "$status" in
     AMBIGUOUS)         wb_err "이메일 ${email}을 쓰는 Keycloak 사용자가 여럿입니다 — 관리 콘솔에서 정리한 뒤 다시 실행하세요." ;;
     USERNAME_MISMATCH) wb_err "이메일 ${email}은 사용자 '${uname}'의 것입니다(요청한 사용자명과 다름)." ;;

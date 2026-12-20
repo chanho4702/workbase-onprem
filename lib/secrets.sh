@@ -5,12 +5,16 @@
 wb_gen_secret() {
   local rule="$1"
   case "$rule" in
-    hex32)  openssl rand -hex 32 ;;
-    alnum24) # 24자 영숫자 — base64에서 기호를 걸러 길이를 채운다
-      local s=""
-      while [[ ${#s} -lt 24 ]]; do s+="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9')"; done
+    hex32)  openssl rand -hex 32 || return 1 ;;
+    alnum24) # 24자 영숫자 — base64에서 기호를 걸러 길이를 채운다(openssl 실패 시 무한 반복하지 않게 즉시 실패)
+      local s="" chunk i=0
+      while [[ ${#s} -lt 24 ]]; do
+        chunk="$(openssl rand -base64 48)" || return 1
+        s+="$(printf '%s' "$chunk" | tr -dc 'A-Za-z0-9')"
+        i=$((i + 1)); (( i < 10 )) || return 1
+      done
       printf '%s' "${s:0:24}" ;;
-    b64-32) openssl rand -base64 32 | tr -d '\n' ;;
+    b64-32) local b; b="$(openssl rand -base64 32)" || return 1; printf '%s' "${b//$'\n'/}" ;;
     fixed:*) printf '%s' "${rule#fixed:}" ;;
     none)   printf '' ;;
     *) wb_die "알 수 없는 생성 규칙: ${rule}" ;;
@@ -48,21 +52,32 @@ wb_secrets_ensure() {
       return 1
     fi
   fi
+  # 이 함수는 `wb_secrets_ensure || exit 1`처럼 불려 errexit가 꺼진다 — 단계마다 실패를 명시적으로 돌려준다.
   if [[ ! -f "$WB_SECRETS_FILE" ]]; then
-    (umask 077
-     printf '# workbase 비밀값 — install.sh가 생성했다. 손으로 고치지 말고 백업은 암호화해 보관한다.\n' >"$WB_SECRETS_FILE"
-     printf '# 빈 볼륨 최초 초기화 때만 반영되는 값(DB·Keycloak·Grafana 관리자)은 바꿔도 적용되지 않는다 — 교체 절차는 docs/operations.md.\n' >>"$WB_SECRETS_FILE")
+    if ! (umask 077
+      printf '# workbase 비밀값 — install.sh가 생성했다. 손으로 고치지 말고 백업은 암호화해 보관한다.\n' >"$WB_SECRETS_FILE" &&
+      printf '# 빈 볼륨 최초 초기화 때만 반영되는 값(DB·Keycloak·Grafana 관리자)은 바꿔도 적용되지 않는다 — 교체 절차는 docs/operations.md.\n' >>"$WB_SECRETS_FILE"); then
+      wb_err "비밀값 파일을 만들지 못했습니다: ${WB_SECRETS_FILE}"; return 1
+    fi
   fi
-  chmod 600 "$WB_SECRETS_FILE"
+  chmod 600 "$WB_SECRETS_FILE" || { wb_err "비밀값 파일 권한을 600으로 바꾸지 못했습니다"; return 1; }
   while read -r k; do
     rule="${WB_SCHEMA_DEF[$k]}"
     if wb_env_has "$WB_SECRETS_FILE" "$k"; then continue; fi
-    v="$(wb_gen_secret "$rule")"
-    wb_env_set "$WB_SECRETS_FILE" "$k" "$v"
+    v="$(wb_gen_secret "$rule")" || { wb_err "비밀값 생성 실패: ${k}"; return 1; }
+    if [[ "$rule" != none && -z "$v" ]]; then wb_err "비밀값 생성 결과가 비었습니다: ${k}(openssl 확인)"; return 1; fi
+    wb_env_set "$WB_SECRETS_FILE" "$k" "$v" || { wb_err "비밀값을 쓰지 못했습니다: ${k}"; return 1; }
+    [[ "$(wb_env_get "$WB_SECRETS_FILE" "$k")" == "$v" ]] || { wb_err "비밀값을 쓴 뒤 다시 읽은 값이 다릅니다: ${k}"; return 1; }
     [[ "$rule" != none ]] && created=$((created + 1))
   done < <(wb_schema_keys_of secret)
-  chmod 600 "$WB_SECRETS_FILE"
-  wb_env_keys "$WB_SECRETS_FILE" >"${manifest}.tmp" && mv -f "${manifest}.tmp" "$manifest"
+  chmod 600 "$WB_SECRETS_FILE" || { wb_err "비밀값 파일 권한을 600으로 바꾸지 못했습니다"; return 1; }
+  # 기록은 실제 파일에 있는 키로만 — 모든 스키마 키가 들어간 뒤에 쓴다.
+  while read -r k; do
+    wb_env_has "$WB_SECRETS_FILE" "$k" || { wb_err "비밀값 키가 빠졌습니다: ${k}"; return 1; }
+  done < <(wb_schema_keys_of secret)
+  if ! { wb_env_keys "$WB_SECRETS_FILE" >"${manifest}.tmp" && mv -f "${manifest}.tmp" "$manifest"; }; then
+    rm -f "${manifest}.tmp"; wb_err "비밀값 기록(${manifest})을 쓰지 못했습니다"; return 1
+  fi
   if [[ $created -gt 0 ]]; then wb_ok "비밀값 ${created}개를 생성했습니다(${WB_SECRETS_FILE}, 권한 600)"; fi
 }
 
