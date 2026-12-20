@@ -75,8 +75,12 @@ AID="$(user_id alice)"
 has_admin "$AID" && ok "ADMIN 역할" || bad "ADMIN 역할 없음"
 has_pw "$AID" && ok "비밀번호 자격증명" || bad "비밀번호 자격증명 없음"
 C1="$(cred_id "$AID")"
+PW_BEFORE="$(cat "$PWF")"
+wb_kc_ensure_admin alice@example.test alice "$PWF" >/dev/null 2>&1; rc=$?
+[[ $rc == 0 && -f "$PWF" && "$(cat "$PWF")" == "$PW_BEFORE" && "$(cred_id "$AID")" == "$C1" ]] \
+  && ok "같은 --password-file로 재실행 → 파일·비밀번호 그대로(첫 로그인 전 재시도 안전)" || bad "재실행이 비밀번호 파일을 바꾸거나 지움 (rc=$rc)"
 wb_kc_ensure_admin alice@example.test alice "${WORK}/alice2.pw" >/dev/null 2>&1; rc=$?
-[[ $rc == 0 && "$(cred_id "$AID")" == "$C1" && ! -e "${WORK}/alice2.pw" ]] && ok "재실행 → 성공, 비밀번호 안 바꿈, 새 파일 정리" || bad "재실행 수렴 (rc=$rc)"
+[[ $rc == 0 && "$(cred_id "$AID")" == "$C1" && ! -e "${WORK}/alice2.pw" ]] && ok "다른 파일로 재실행 → 성공, 비밀번호 안 바꿈, 파일 안 만듦" || bad "재실행 수렴 (rc=$rc)"
 wb_kc_ensure_admin alice@example.test bob "${WORK}/x.pw" >/dev/null 2>&1; rc=$?
 [[ $rc == 1 ]] && ok "같은 이메일·다른 사용자명 → 거부" || bad "사용자명 불일치 허용 (rc=$rc)"
 wb_kc_ensure_admin other@example.test alice "${WORK}/y.pw" >/dev/null 2>&1; rc=$?
