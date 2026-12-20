@@ -23,7 +23,11 @@ sudo workbase restart web
 
 ## selfsigned: 사용자 PC 신뢰
 
-`/etc/workbase/tls/ca.crt`를 사용자 PC나 사내 GPO로 신뢰 루트에 배포한다. 서버 인증서는 825일마다 다시 만들어야 하며, 기존 파일을 지우고 `install.sh`를 다시 실행하면 된다(CA는 유지된다).
+`/etc/workbase/tls/ca.crt`를 사용자 PC나 사내 GPO로 신뢰 루트에 배포한다. 서버 인증서는 825일마다 다시 만들어야 하며, `fullchain.pem`·`privkey.pem`을 지우고 `install.sh`를 다시 실행하면 된다(CA는 유지된다).
+
+내부 CA 개인키는 **`/etc/workbase/ca/`(700)** 에만 있다. web 컨테이너에 읽기 전용으로 붙는 `/etc/workbase/tls/`에는 `fullchain.pem`·`privkey.pem`(600)·`ca.crt`(공개) 세 파일만 둔다 — 컨테이너가 침해돼도 사내 신뢰 루트로 쓰는 CA 키로 아무 인증서나 만들 수 없게. `install.sh`·`doctor`가 `tls/`의 다른 파일을 실패로 보고, 옛 배치(`tls/ca.key`)는 `ca/`로 옮긴다(같은 키가 이미 있으면 사본만 지우고, 다른 키면 멈춘다).
+
+`provided` 모드에서 `doctor`는 인증서 체인을 이 서버의 시스템 신뢰 저장소로 검증한다. 사내 CA가 서버에 설치돼 있지 않아 실패하면 경고 한 번 남기고 경로 점검만 이어 간다. 인증서·키 짝, 만료, 도메인(SAN) 일치는 별도로 실패로 본다.
 
 ## HSTS
 
