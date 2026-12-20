@@ -127,11 +127,24 @@ wb_release_version() {
 
 wb_is_root() { [[ "$(id -u)" -eq 0 ]]; }
 
-# 한 번에 하나의 관리 명령만(up·install이 겹치면 compose가 엉킨다).
+# pid가 이 프로세스의 조상인가(잠금 상속 판정 — 환경변수만 복사해 잠금을 우회하지 못하게).
+_wb_is_ancestor() {
+  local p="$PPID" target="$1"
+  while [[ -n "$p" && "$p" -gt 1 ]]; do
+    [[ "$p" == "$target" ]] && return 0
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+  done
+  return 1
+}
+
+# 한 번에 하나의 관리 명령만(P2-08) — 설정·비밀값·TLS·파생값·컨테이너를 바꾸는 명령은 전부 이 잠금 아래서 돈다.
+# 설치기가 잡은 잠금은 자식 CLI(install → workbase up 등)가 이어받는다(WB_LOCK_HELD). flock이 없으면 진행하지 않는다.
 wb_lock() {
+  if [[ -n "${WB_LOCK_HELD:-}" ]] && { [[ "$WB_LOCK_HELD" == "$$" ]] || _wb_is_ancestor "$WB_LOCK_HELD"; }; then return 0; fi
+  command -v flock >/dev/null 2>&1 || wb_die "flock이 필요합니다(util-linux)."
   mkdir -p "$WB_STATE_DIR"
   exec 9>"${WB_STATE_DIR}/.lock"
-  if command -v flock >/dev/null 2>&1; then
-    flock -n 9 || wb_die "다른 workbase 명령이 실행 중입니다(${WB_STATE_DIR}/.lock)."
-  fi
+  flock -n 9 || wb_die "다른 workbase 명령(또는 install.sh)이 실행 중입니다(${WB_STATE_DIR}/.lock)."
+  WB_LOCK_HELD="$$"
+  export WB_LOCK_HELD
 }

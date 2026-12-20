@@ -17,11 +17,37 @@ wb_gen_secret() {
   esac
 }
 
+# 기존 설치 데이터가 있는가(DB 볼륨). 도커를 못 부르면 "있다"로 본다(fail-closed).
+_wb_existing_data() {
+  local out
+  out="$(wb_docker_clean volume ls -q --filter "name=^${WB_PROJECT}_db$" 2>/dev/null)" || return 0
+  [[ -n "$out" ]]
+}
+
 # 빠진 비밀값만 생성해 채운다. 출력은 "생성한 키 이름"뿐.
+# 유실 구분(P2-04): 생성한 키 이름을 ${WB_STATE_DIR}/secrets.keys(값 없음)에 기록한다.
+#   - 기록에 있던 키가 파일에서 사라짐 → 유실. 새로 만들면 기존 DB·암호문과 어긋나므로 거부.
+#   - 기록이 없는데 기존 DB 볼륨이 있음(파일·기록 동시 유실) → 거부.
+#   - 기록에 없는 키(새 스키마 키) → 생성.
+# 의도한 재생성만 WB_SECRETS_ALLOW_REGEN=1(install --regenerate-missing-secrets)로 허용한다.
 wb_secrets_ensure() {
-  local k rule v created=0
-  mkdir -p "$WB_CONFIG_DIR"
+  local k rule v created=0 manifest="${WB_STATE_DIR}/secrets.keys" lost=() known=","
+  mkdir -p "$WB_CONFIG_DIR" "$WB_STATE_DIR" || return 1
   chmod 700 "$WB_CONFIG_DIR" 2>/dev/null || true
+  if [[ -f "$manifest" ]]; then known=",$(paste -sd, "$manifest"),"; fi
+  if [[ "${WB_SECRETS_ALLOW_REGEN:-0}" != 1 ]]; then
+    while read -r k; do
+      wb_env_has "$WB_SECRETS_FILE" "$k" && continue
+      if [[ "$known" == *",${k},"* ]]; then lost+=("$k")
+      elif [[ ! -f "$manifest" ]] && _wb_existing_data; then lost+=("$k"); fi
+    done < <(wb_schema_keys_of secret)
+    if (( ${#lost[@]} > 0 )); then
+      wb_err "기존 설치의 비밀값이 없습니다: ${lost[*]}"
+      wb_err "  새로 만들면 기존 DB 비밀번호·Keycloak 클라이언트·저장 자격증명 암호화 키와 어긋납니다."
+      wb_err "  ${WB_SECRETS_FILE}을 백업에서 복원하세요. 데이터를 버리고 새로 만드는 경우에만 --regenerate-missing-secrets."
+      return 1
+    fi
+  fi
   if [[ ! -f "$WB_SECRETS_FILE" ]]; then
     (umask 077
      printf '# workbase 비밀값 — install.sh가 생성했다. 손으로 고치지 말고 백업은 암호화해 보관한다.\n' >"$WB_SECRETS_FILE"
@@ -36,6 +62,7 @@ wb_secrets_ensure() {
     [[ "$rule" != none ]] && created=$((created + 1))
   done < <(wb_schema_keys_of secret)
   chmod 600 "$WB_SECRETS_FILE"
+  wb_env_keys "$WB_SECRETS_FILE" >"${manifest}.tmp" && mv -f "${manifest}.tmp" "$manifest"
   if [[ $created -gt 0 ]]; then wb_ok "비밀값 ${created}개를 생성했습니다(${WB_SECRETS_FILE}, 권한 600)"; fi
 }
 

@@ -22,60 +22,162 @@ wb_realm_render() {
   mv -f "$tmp" "$out"
 }
 
-# kcadm 호출 — master 관리자 비밀번호는 argv가 아니라 env로 넘긴다(호스트 ps에 보이지 않게).
+# kcadm 호출 — 비밀값은 argv에 싣지 않는다(P2-02).
+#   master 관리자 비밀번호: KC_CLI_PASSWORD env(kcadm이 직접 읽는다) — 호스트·컨테이너 ps 어디에도 보이지 않는다.
+#   docker exec -e NAME(값 없음)은 호출한 셸의 env에서 값을 가져온다 — docker 명령행에도 실리지 않는다.
+#   (그래서 여기서는 env -i로 비운 wb_docker_clean이 아니라 docker를 직접 부른다 — exec는 compose 보간과 무관하다.)
+#   임시 설정 파일은 trap으로 항상 지운다.
+# 인수: 스크립트 [WB_ARG1] [WB_ARG2]. 새 임시 비밀번호가 필요하면 호출자가 WB_NEWPW를 env로 준다.
 _wb_kcadm() {
   local script="$1" cid
-  cid="$(wb_compose ps -q keycloak)"
-  [[ -n "$cid" ]] || wb_die "keycloak 컨테이너가 실행 중이 아닙니다."
-  # docker exec -e NAME(값 없음)은 호출한 셸의 env에서 값을 가져온다 — argv에 비밀값이 실리지 않는다.
+  cid="$(wb_compose ps -q keycloak 2>/dev/null)" || cid=""
+  [[ -n "$cid" ]] || { wb_err "keycloak 컨테이너가 실행 중이 아닙니다."; return 1; }
   KCADM_USER="$(wb_env_get "$WB_SECRETS_FILE" KC_ADMIN_USERNAME)" \
-  KCADM_PASS="$(wb_env_get "$WB_SECRETS_FILE" KC_ADMIN_PASSWORD)" \
-  WB_ARG3="${4:-}" \
-    docker exec -i -e KCADM_USER -e KCADM_PASS -e WB_ARG3 -e KCADM_REALM="$(wb_env_get "$WB_CONFIG_FILE" KC_REALM)" \
-      -e WB_ARG1="${2:-}" -e WB_ARG2="${3:-}" \
+  KC_CLI_PASSWORD="$(wb_env_get "$WB_SECRETS_FILE" KC_ADMIN_PASSWORD)" \
+  WB_NEWPW="${WB_NEWPW:-}" \
+  KCADM_REALM="$(wb_env_get "$WB_CONFIG_FILE" KC_REALM)" \
+  WB_ARG1="${2:-}" WB_ARG2="${3:-}" \
+    docker exec -e KCADM_USER -e KC_CLI_PASSWORD -e WB_NEWPW -e KCADM_REALM -e WB_ARG1 -e WB_ARG2 \
       "$cid" bash -c '
         set -euo pipefail
+        CFG="$(mktemp /tmp/kcadm.XXXXXX)"
+        trap "rm -f \"$CFG\" \"$CFG.log\"" EXIT
         K=/opt/keycloak/bin/kcadm.sh
-        $K config credentials --config /tmp/kcadm.config --server http://127.0.0.1:8080/auth --realm master \
-          --user "$KCADM_USER" --password "$KCADM_PASS" >/dev/null
-        kc() { $K "$@" --config /tmp/kcadm.config; }
-        '"$script"'
-        rm -f /tmp/kcadm.config'
+        # 로그인 안내("Logging into …")는 성공 때 숨기고, 실패 때만 보인다.
+        if ! $K config credentials --config "$CFG" --server http://127.0.0.1:8080/auth --realm master --user "$KCADM_USER" >"$CFG.log" 2>&1; then
+          cat "$CFG.log" >&2; rm -f "$CFG.log"; exit 1
+        fi
+        rm -f "$CFG.log"
+        kc() { $K "$@" --config "$CFG"; }
+        '"$script" </dev/null
 }
 
 wb_kc_realm_exists() {
   _wb_kcadm 'kc get "realms/$KCADM_REALM" --fields realm >/dev/null'
 }
 
-# 첫 관리자 Keycloak 계정 — 있으면 건드리지 않는다(비밀번호를 다시 만들지 않는다).
-# 임시 비밀번호(최초 로그인 때 변경 강제)는 호출자에게 표준출력으로만 돌려준다 — 파일·로그에 남기지 않는다.
-wb_kc_create_admin() {
-  local email="$1" username="${2:-}" pw
-  [[ "$email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || wb_die "이메일 형식이 틀렸습니다: ${email}"
-  [[ -n "$username" ]] || username="${email%%@*}"
-  username="${username,,}"
-  # 정책: 12자 이상·사용자명/이메일 불포함 — 20자 영숫자 + 기호 하나
-  pw="$(wb_gen_secret alnum24)"; pw="${pw:0:20}-Wb"
-  local out
-  out="$(_wb_kcadm '
-    if [ -n "$(kc get users -r "$KCADM_REALM" -q "username=$WB_ARG1" -q exact=true --fields id --format csv --noquotes)" ]; then
-      echo EXISTS; exit 0
-    fi
-    kc create users -r "$KCADM_REALM" -s "username=$WB_ARG1" -s "email=$WB_ARG2" -s enabled=true -s emailVerified=true >/dev/null
-    kc set-password -r "$KCADM_REALM" --username "$WB_ARG1" --new-password "$WB_ARG3" --temporary >/dev/null
-    kc add-roles -r "$KCADM_REALM" --uusername "$WB_ARG1" --rolename ADMIN >/dev/null
-    echo CREATED' "$username" "$email" "$pw")" || wb_die "Keycloak 관리자 계정을 만들지 못했습니다(keycloak 로그 확인: workbase logs keycloak)."
-  case "$out" in
-    *EXISTS*)  wb_warn "Keycloak 사용자 '${username}'가 이미 있습니다 — 비밀번호를 바꾸지 않았습니다."; return 2 ;;
-    *CREATED*) printf '%s\t%s\n' "$username" "$pw" ;;
-    *) wb_die "알 수 없는 kcadm 결과" ;;
-  esac
+# 제어 터미널이 실제로 있는가 — /dev/tty를 열 수 있어야 한다(쓰기 권한 비트만으로는 판정하지 않는다).
+wb_has_tty() { { : >/dev/tty; } 2>/dev/null; }
+
+# 임시 비밀번호 파일을 먼저 안전하게 쓴다(같은 디렉터리 임시 파일 → 600 → 교체). 기존 파일 권한을 물려받지 않는다.
+_wb_write_secret_file() {
+  local path="$1" val="$2" dir tmp
+  dir="$(dirname "$path")"
+  [[ -d "$dir" ]] || { wb_err "비밀번호 파일 디렉터리가 없습니다: ${dir}"; return 1; }
+  [[ ! -d "$path" ]] || { wb_err "비밀번호 파일 경로가 디렉터리입니다: ${path}"; return 1; }
+  tmp="$(umask 077; mktemp "${dir}/.wb-admin-pw.XXXXXX")" || { wb_err "비밀번호 파일을 만들 수 없습니다: ${dir}"; return 1; }
+  if ! { printf '%s\n' "$val" >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$path"; }; then
+    rm -f "$tmp"; wb_err "비밀번호 파일을 쓰지 못했습니다: ${path}"; return 1
+  fi
 }
 
-# auth 사용자 id 조회 — 관리자가 한 번 로그인해야 authdb.users에 행이 생긴다.
-wb_auth_user_id_by_email() {
-  local email="$1"
-  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]] || wb_die "이메일 형식이 틀렸습니다: ${email}"
-  wb_compose exec -T postgres psql -X -At -U workbase -d authdb -v ON_ERROR_STOP=1 \
-    -c "SELECT id FROM users WHERE lower(email) = lower('${email}') ORDER BY id LIMIT 1"
+# 첫 관리자 Keycloak 계정 보장(P1-06·P1-08). 재실행해도 같은 결과로 수렴한다.
+#   - 이메일로 찾는다(정확 일치). 2명 이상이면 거부. 사용자명이 주어졌는데 다르면 거부.
+#   - 이메일 사용자가 없는데 사용자명이 다른 이메일로 이미 있으면 거부.
+#   - 없으면 만든다. 있든 만들었든: enabled·emailVerified, realm 역할 ADMIN을 보장한다.
+#   - 비밀번호 자격증명이 없을 때만 임시 비밀번호를 설정한다(있으면 바꾸지 않는다).
+#   - 끝에 ADMIN 역할과 비밀번호 자격증명을 다시 읽어 확인한다.
+# 비밀번호 전달: --password-file(600, 계정 변경 전에 먼저 씀) 또는 제어 터미널. 둘 다 없으면 아무것도 바꾸지 않고 실패.
+# 출력(stdout): 없음. 반환: 0 성공.
+wb_kc_ensure_admin() {
+  local email="$1" username="${2:-}" pwfile="${3:-}" pw out status uname
+  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { wb_err "이메일 형식이 틀렸습니다: ${email}"; return 1; }
+  if [[ -n "$username" ]]; then
+    username="${username,,}"
+    [[ "$username" =~ ^[a-z0-9._-]{1,64}$ ]] || { wb_err "사용자명 형식이 틀렸습니다: ${username}"; return 1; }
+  fi
+  if [[ -z "$pwfile" ]] && ! wb_has_tty; then
+    wb_err "임시 비밀번호를 전달할 제어 터미널이 없습니다 — --password-file <경로>를 주세요(표준출력으로는 내보내지 않습니다)."
+    return 1
+  fi
+  # 정책: 12자 이상·사용자명/이메일 불포함 — 20자 영숫자 + 기호 하나
+  pw="$(wb_gen_secret alnum24)"; pw="${pw:0:20}-Wb"
+  if [[ -n "$pwfile" ]]; then _wb_write_secret_file "$pwfile" "$pw" || return 1; fi
+  out="$(WB_NEWPW="$pw" _wb_kcadm '
+    R="$KCADM_REALM"; EMAIL="$WB_ARG1"; WANT_USER="$WB_ARG2"
+    rows="$(kc get users -r "$R" -q "email=$EMAIL" -q exact=true --fields id,username --format csv --noquotes)"
+    n="$(printf "%s\n" "$rows" | grep -c . || true)"
+    if [ "$n" -gt 1 ]; then echo "RESULT AMBIGUOUS -"; exit 0; fi
+    if [ "$n" -eq 1 ]; then
+      ID="${rows%%,*}"; UNAME="${rows#*,}"
+      if [ -n "$WANT_USER" ] && [ "$WANT_USER" != "$UNAME" ]; then echo "RESULT USERNAME_MISMATCH $UNAME"; exit 0; fi
+    else
+      UNAME="${WANT_USER:-${EMAIL%%@*}}"; UNAME="$(printf "%s" "$UNAME" | tr "[:upper:]" "[:lower:]")"
+      if [ -n "$(kc get users -r "$R" -q "username=$UNAME" -q exact=true --fields id --format csv --noquotes)" ]; then
+        echo "RESULT USERNAME_TAKEN $UNAME"; exit 0
+      fi
+      kc create users -r "$R" -s "username=$UNAME" -s "email=$EMAIL" -s enabled=true -s emailVerified=true >/dev/null
+      ID="$(kc get users -r "$R" -q "username=$UNAME" -q exact=true --fields id --format csv --noquotes)"
+    fi
+    kc update "users/$ID" -r "$R" -s enabled=true -s emailVerified=true >/dev/null
+    kc add-roles -r "$R" --uid "$ID" --rolename ADMIN >/dev/null
+    STATUS=KEPT
+    if ! kc get "users/$ID/credentials" -r "$R" --fields type --format csv --noquotes | grep -qx password; then
+      printf "{\"type\":\"password\",\"value\":\"%s\",\"temporary\":true}" "$WB_NEWPW" | kc update "users/$ID/reset-password" -r "$R" -f - >/dev/null
+      STATUS=PASSWORD_SET
+    fi
+    kc get "users/$ID/role-mappings/realm" -r "$R" --fields name --format csv --noquotes | grep -qx ADMIN || { echo "RESULT VERIFY_ROLE $UNAME"; exit 0; }
+    kc get "users/$ID/credentials" -r "$R" --fields type --format csv --noquotes | grep -qx password || { echo "RESULT VERIFY_PASSWORD $UNAME"; exit 0; }
+    echo "RESULT $STATUS $UNAME"' "$email" "$username")" || out=""
+  out="$(printf '%s\n' "$out" | grep '^RESULT ' | tail -n 1)"
+  status="$(printf '%s' "$out" | awk '{print $2}')"; uname="$(printf '%s' "$out" | awk '{print $3}')"
+  case "$status" in
+    PASSWORD_SET)
+      if [[ -n "$pwfile" ]]; then
+        wb_ok "Keycloak 관리자 '${uname}' 준비 — 임시 비밀번호는 ${pwfile}(권한 600)에 있습니다. 확인 후 지우세요."
+      else
+        printf '\n  Keycloak 관리자 계정: %s\n  임시 비밀번호(한 번만 표시, 최초 로그인 때 변경): %s\n\n' "$uname" "$pw" >/dev/tty
+        wb_ok "Keycloak 관리자 '${uname}' 준비(임시 비밀번호는 터미널에 표시)"
+      fi
+      return 0 ;;
+    KEPT)
+      [[ -n "$pwfile" ]] && rm -f "$pwfile"
+      wb_ok "Keycloak 관리자 '${uname}'가 이미 있습니다 — ADMIN 역할을 확인했고 기존 비밀번호는 바꾸지 않았습니다."
+      return 0 ;;
+  esac
+  [[ -n "$pwfile" ]] && rm -f "$pwfile"
+  case "$status" in
+    AMBIGUOUS)         wb_err "이메일 ${email}을 쓰는 Keycloak 사용자가 여럿입니다 — 관리 콘솔에서 정리한 뒤 다시 실행하세요." ;;
+    USERNAME_MISMATCH) wb_err "이메일 ${email}은 사용자 '${uname}'의 것입니다(요청한 사용자명과 다름)." ;;
+    USERNAME_TAKEN)    wb_err "사용자명 '${uname}'은 다른 이메일로 이미 있습니다 — --username으로 다른 이름을 주세요." ;;
+    VERIFY_ROLE|VERIFY_PASSWORD) wb_err "계정 '${uname}' 검증 실패(${status}) — 다시 실행하면 이어서 고칩니다." ;;
+    *)                 wb_err "Keycloak 관리자 계정을 준비하지 못했습니다(keycloak 로그 확인: workbase logs keycloak)." ;;
+  esac
+  return 1
+}
+
+# 첫 관리자 지정 대상 확인(P1-05) — 이메일이 아니라 Keycloak subject로 auth 계정을 찾는다.
+#   Keycloak: 이메일 정확 일치 사용자가 정확히 1명, enabled, realm 역할 ADMIN 보유 → 그 id(= 토큰 sub).
+#   authdb:   keycloak_sub = 그 id인 행이 정확히 1개, enabled.
+# 출력: auth 사용자 id. 확인 못 하면 1.
+wb_bootstrap_target_id() {
+  local email="$1" out sub rows id enabled
+  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { wb_err "이메일 형식이 틀렸습니다: ${email}"; return 1; }
+  out="$(_wb_kcadm '
+    R="$KCADM_REALM"
+    rows="$(kc get users -r "$R" -q "email=$WB_ARG1" -q exact=true --fields id,enabled --format csv --noquotes)"
+    n="$(printf "%s\n" "$rows" | grep -c . || true)"
+    [ "$n" -eq 1 ] || { echo "RESULT COUNT $n"; exit 0; }
+    ID="${rows%%,*}"; EN="${rows#*,}"
+    [ "$EN" = true ] || { echo "RESULT DISABLED -"; exit 0; }
+    kc get "users/$ID/role-mappings/realm" -r "$R" --fields name --format csv --noquotes | grep -qx ADMIN || { echo "RESULT NOT_ADMIN -"; exit 0; }
+    echo "RESULT OK $ID"' "$email")" || out=""
+  out="$(printf '%s\n' "$out" | grep '^RESULT ' | tail -n 1)"
+  case "$(printf '%s' "$out" | awk '{print $2}')" in
+    OK) sub="$(printf '%s' "$out" | awk '{print $3}')" ;;
+    COUNT) wb_err "Keycloak에서 이메일 ${email} 사용자가 정확히 1명이 아닙니다($(printf '%s' "$out" | awk '{print $3}')명)."; return 1 ;;
+    DISABLED) wb_err "Keycloak 사용자 ${email}가 비활성입니다."; return 1 ;;
+    NOT_ADMIN) wb_err "Keycloak 사용자 ${email}에게 realm 역할 ADMIN이 없습니다 — 먼저 'workbase admin create --email ${email}'."; return 1 ;;
+    *) wb_err "Keycloak 사용자를 조회하지 못했습니다."; return 1 ;;
+  esac
+  [[ "$sub" =~ ^[A-Za-z0-9-]{1,64}$ ]] || { wb_err "예상하지 못한 Keycloak 사용자 id 형식"; return 1; }
+  rows="$(printf "SELECT id::text || '|' || enabled::text FROM users WHERE keycloak_sub = :'sub';\n" \
+    | wb_compose exec -T postgres psql -X -At -U workbase -d authdb -v ON_ERROR_STOP=1 -v "sub=${sub}" 2>&1)" \
+    || { wb_err "authdb 조회 실패: ${rows}"; return 1; }
+  [[ "$(printf '%s\n' "$rows" | grep -c '|')" == 1 ]] || {
+    wb_err "auth 계정이 아직 없습니다 — ${email}로 먼저 한 번 로그인하세요(승인 대기 화면이 보이면 정상)."; return 1; }
+  id="${rows%%|*}"; enabled="${rows#*|}"
+  [[ "$enabled" == true ]] || { wb_err "auth 계정(id ${id})이 비활성입니다."; return 1; }
+  [[ "$id" =~ ^[0-9]+$ ]] || { wb_err "예상하지 못한 auth id 형식"; return 1; }
+  printf '%s' "$id"
 }

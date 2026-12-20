@@ -67,6 +67,8 @@ WorkBase 온프렘 설치(온라인)
   --non-interactive          질문하지 않는다 — 필수 값이 없으면 즉시 실패
   --yes                      확인 질문에 모두 예
   --dry-run                  점검과 생성될 설정만 보이고 아무것도 바꾸지 않는다
+  --regenerate-missing-secrets
+                             기존 설치의 비밀값이 사라졌을 때 새로 만든다(기존 DB·암호문과 어긋남 — 데이터를 버리는 경우만)
   -h, --help
 
 아직 없음(M2·M3): --bundle(폐쇄망) · --registry(사내 미러) · --answers
@@ -107,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --non-interactive) WB_NON_INTERACTIVE=1; shift ;;
     --yes|-y) WB_ASSUME_YES=1; shift ;;
     --dry-run) A_DRYRUN=1; shift ;;
+    --regenerate-missing-secrets) export WB_SECRETS_ALLOW_REGEN=1; shift ;;
     --bundle|--registry|--answers) wb_not_yet "$1" "M2" ;;
     -h|--help) usage; exit 0 ;;
     *) usage; wb_die "모르는 옵션: $1" ;;
@@ -122,10 +125,15 @@ if [[ "$A_DRYRUN" == 1 ]]; then
   _dry="$(mktemp -d)"
   WB_CONFIG_DIR="${_dry}/etc"; WB_STATE_DIR="${_dry}/var"; WB_RUN_DIR="${WB_STATE_DIR}/run"
   WB_CONFIG_FILE="${WB_CONFIG_DIR}/workbase.env"; WB_SECRETS_FILE="${WB_CONFIG_DIR}/secrets.env"
-  WB_DERIVED_FILE="${WB_RUN_DIR}/derived.env"; WB_TLS_DIR="${WB_CONFIG_DIR}/tls"
+  WB_DERIVED_FILE="${WB_RUN_DIR}/derived.env"; WB_TLS_DIR="${WB_CONFIG_DIR}/tls"; WB_CA_DIR="${WB_CONFIG_DIR}/ca"
+  export WB_SECRETS_ALLOW_REGEN=1   # 임시 위치의 새 비밀값 — 기존 설치 데이터와 무관
   trap 'rm -rf "$_dry"' EXIT
-elif ! wb_is_root && [[ -z "${WORKBASE_CONFIG_DIR:-}" ]]; then
-  wb_die "root 권한이 필요합니다: sudo ./install.sh …"
+else
+  if ! wb_is_root && [[ -z "${WORKBASE_CONFIG_DIR:-}" ]]; then
+    wb_die "root 권한이 필요합니다: sudo ./install.sh …"
+  fi
+  # 설치 전 과정(설정·비밀값·TLS·릴리스·기동)을 한 잠금 아래서 — 자식 workbase 명령은 이 잠금을 이어받는다.
+  wb_lock
 fi
 
 wb_schema_load
@@ -187,6 +195,11 @@ if [[ -z "$A_ADMIN_EMAIL" && "$WB_NON_INTERACTIVE" != 1 && -z "$(existing PLATFO
   wb_ask A_ADMIN_EMAIL "첫 관리자 이메일(비우면 나중에 workbase admin create)" ""
 fi
 
+# 첫 관리자 임시 비밀번호는 제어 터미널 또는 --admin-password-file로만 전달한다 — 둘 다 없으면 아무것도 바꾸기 전에 멈춘다.
+if [[ -n "$A_ADMIN_EMAIL" && -z "$A_ADMIN_PWFILE" && "$A_DRYRUN" != 1 ]] && ! wb_has_tty; then
+  wb_die "제어 터미널이 없습니다 — --admin-password-file <경로>를 주세요(임시 비밀번호를 표준출력으로 내보내지 않습니다)."
+fi
+
 # ── 2) 설정 파일 ─────────────────────────────────────────────────────
 wb_step "설정 파일"
 mkdir -p "$WB_CONFIG_DIR"; chmod 700 "$WB_CONFIG_DIR"
@@ -207,13 +220,13 @@ while read -r key; do
   wb_env_has "$WB_CONFIG_FILE" "$key" || wb_env_set "$WB_CONFIG_FILE" "$key" "${WB_SCHEMA_DEF[$key]}"
 done < <(wb_schema_keys_of config)
 wb_config_validate || wb_die "설정 검증 실패: ${WB_CONFIG_FILE}"
-wb_secrets_ensure
+wb_secrets_ensure || exit 1
 
 # ── 3) TLS ───────────────────────────────────────────────────────────
 wb_step "TLS(${ANS_TLS_MODE})"
 case "$ANS_TLS_MODE" in
-  provided) [[ -n "$A_CERT" ]] && wb_tls_install_provided "$A_CERT" "$A_KEY" ;;
-  selfsigned) wb_tls_selfsigned "$ANS_WORKBASE_DOMAIN" ;;
+  provided) if [[ -n "$A_CERT" ]]; then wb_tls_install_provided "$A_CERT" "$A_KEY" || exit 1; fi ;;
+  selfsigned) wb_tls_selfsigned "$ANS_WORKBASE_DOMAIN" || exit 1 ;;
   external) wb_info "앞단 LB가 TLS를 종단합니다 — LB에서 http://<이 서버>:${ANS_HTTP_PORT} 로 보내고 X-Forwarded-For를 붙이세요." ;;
   off) wb_warn "HTTP 전용(TLS off) — PoC·CI 전용입니다. 쿠키 Secure가 꺼집니다." ;;
 esac
@@ -232,7 +245,8 @@ wb_preflight "$PROFILES" 1 || exit 1
 
 if [[ "$A_DRYRUN" == 1 ]]; then
   wb_step "드라이런 — compose 렌더 검사"
-  wb_compose_check && wb_ok "렌더 정상. 실제 설치는 --dry-run 없이 다시 실행하세요."
+  wb_compose_check || { wb_err "드라이런: compose 렌더·모델 대조 실패"; exit 1; }
+  wb_ok "렌더 정상. 실제 설치는 --dry-run 없이 다시 실행하세요."
   wb_info "생성될 설정(비밀값 제외):"
   grep -E '^[A-Z][A-Z0-9_]*=' "$WB_CONFIG_FILE" >&2
   exit 0
@@ -283,14 +297,31 @@ SMOKE=ok
 "$CLI" doctor --acceptance || SMOKE=fail
 
 # ── 10) gRPC monitor → enforce ───────────────────────────────────────
+# GRPC_RESULT: enforced | already | declined | skipped | warnings | failed. --grpc-enforce(또는 --yes)를 줬는데 enforced가
+# 아니면 설치는 실패(종료 코드 1)로 끝난다 — 요청한 보안 상태에 도달하지 못한 설치를 완료로 보고하지 않는다(P1-04).
 GRPC_MODE="$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_GRPC_AUTH_MODE)"
-if [[ "$SMOKE" == ok && "$GRPC_MODE" == monitor && "$A_GRPC" != no ]]; then
+GRPC_RESULT=skipped
+if [[ "$GRPC_MODE" == enforce ]]; then
+  GRPC_RESULT=already
+elif [[ "$SMOKE" == ok && "$A_GRPC" != no ]]; then
   wb_step "서비스 간 gRPC 토큰 — monitor 경고 확인"
   if wb_grpc_check 120; then
     if [[ "$A_GRPC" == yes ]] || wb_confirm "경고 0건 — enforce(토큰 없는 호출 거부)로 올릴까요?"; then
-      "$CLI" grpc enforce 30 && GRPC_MODE=enforce
+      # grpc enforce는 경고 재확인 → 전환(실패 시 자동 되돌림) → 직후 경고 0 → 인수 스모크 재실행까지 한다.
+      if "$CLI" grpc enforce 30; then GRPC_RESULT=enforced; else GRPC_RESULT=failed; fi
+    else
+      GRPC_RESULT=declined
     fi
+  else
+    GRPC_RESULT=warnings
   fi
+fi
+GRPC_MODE="$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_GRPC_AUTH_MODE)"
+INSTALL_OK=1
+[[ "$SMOKE" == ok ]] || INSTALL_OK=0
+if [[ "$A_GRPC" == yes && "$GRPC_RESULT" != enforced && "$GRPC_RESULT" != already ]]; then
+  wb_err "gRPC enforce 전환을 요청했지만 완료하지 못했습니다(${GRPC_RESULT}) — 현재 모드 ${GRPC_MODE}."
+  INSTALL_OK=0
 fi
 
 # ── 11) 기록·안내 ────────────────────────────────────────────────────
@@ -303,6 +334,7 @@ cat >"${WB_STATE_DIR}/install-record.json" <<EOF
   "profiles": "${PROFILES}",
   "tlsMode": "${ANS_TLS_MODE}",
   "grpcAuthMode": "${GRPC_MODE}",
+  "grpcResult": "${GRPC_RESULT}",
   "acceptanceSmoke": "${SMOKE}",
   "lockSha256": "$(sha256sum "${REL_DIR}/versions.lock" | cut -d' ' -f1)",
   "license": null
@@ -312,15 +344,18 @@ chmod 600 "${WB_STATE_DIR}/install-record.json"
 
 PUBLIC="$(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PUBLIC_URL)"
 printf '\n' >&2
-if [[ "$SMOKE" == ok ]]; then wb_ok "설치 완료 — ${PUBLIC}"; else wb_err "기동은 했지만 인수 스모크가 실패했습니다 — 'workbase doctor' 결과를 확인하세요."; fi
+if [[ "$INSTALL_OK" == 1 ]]; then wb_ok "설치 완료 — ${PUBLIC}"
+elif [[ "$SMOKE" != ok ]]; then wb_err "기동은 했지만 인수 스모크가 실패했습니다 — 'workbase doctor' 결과를 확인하세요."
+else wb_err "설치는 끝났지만 요청한 gRPC enforce에 도달하지 못했습니다 — 'workbase grpc check' 후 'workbase grpc enforce'."; fi
+LOGIN_PATH="$(wb_login_path)"
 cat >&2 <<EOF
 
 다음 단계
-  1. ${PUBLIC}/wiki/ (또는 /alm/)에서 첫 관리자로 로그인 → 임시 비밀번호 변경 → "승인 대기" 화면이 보이면 정상
+  1. ${PUBLIC}${LOGIN_PATH} 에서 첫 관리자로 로그인 → 임시 비밀번호 변경 → "승인 대기" 화면이 보이면 정상
   2. sudo workbase admin bootstrap --email ${A_ADMIN_EMAIL:-<관리자 이메일>}   # org 전역 관리자 지정
   3. sudo workbase doctor                                                    # 언제든 진단
 $( [[ "$ANS_TLS_MODE" == selfsigned ]] && printf '  4. 사용자 PC에 내부 CA 배포: %s/ca.crt\n' "$WB_TLS_DIR" )
 $( [[ "$GRPC_MODE" == monitor ]] && printf '  ※ gRPC 토큰 검사는 아직 monitor입니다. 경고 0을 확인한 뒤: sudo workbase grpc enforce\n' )
   Keycloak 관리 콘솔: ${PUBLIC}/auth/admin/ (ADMIN_ALLOW_CIDRS 대역에서만, master 관리자 계정은 ${WB_SECRETS_FILE})
 EOF
-[[ "$SMOKE" == ok ]]
+[[ "$INSTALL_OK" == 1 ]]
