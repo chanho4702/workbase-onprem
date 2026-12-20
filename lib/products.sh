@@ -149,9 +149,31 @@ wb_derive() {
       *) printf 'WB_HTTPS_PUBLISH=127.0.0.1:%s\n' "$(wb_env_get "$WB_CONFIG_FILE" HTTPS_PORT)" ;;
     esac
     printf 'WB_TLS_DIR=%s\n' "$WB_TLS_DIR"
+    # 게이트웨이 관리자 헬스 표 — 설치된 것만 주소, 나머지는 빈 값(행 제외).
+    _wb_health() { if [[ "$2" == 1 ]]; then printf 'HEALTH_URL_%s=%s\n' "$1" "$3"; else printf 'HEALTH_URL_%s=\n' "$1"; fi; }
+    local has
+    has=0; wb_has_product "$products" wiki && has=1
+    _wb_health WIKI_BACKEND "$has" http://wiki-backend:9110/actuator/health
+    _wb_health COLLABORATION_SERVICE "$has" http://collaboration-service:9150/health
+    has=0; wb_has_product "$products" alm && has=1;   _wb_health ALM_BACKEND "$has" http://alm-backend:9120/actuator/health
+    has=0; wb_has_product "$products" board && has=1; _wb_health BOARD_SERVICE "$has" http://board-service:9100/actuator/health
+    has=0; wb_has_product "$products" agent && has=1; _wb_health AGENT_SERVICE "$has" http://agent-service:9160/actuator/health
+    has=0; [[ "$docs" == on ]] && has=1;               _wb_health DOCS_BACKEND "$has" http://docs-backend:9110/actuator/health
+    has=0; [[ "$obs" == on ]] && has=1
+    _wb_health LOKI "$has" http://loki:3100/ready
+    _wb_health GRAFANA "$has" http://grafana:3000/grafana/api/health
     printf 'WB_REALM_FILE=%s/realm.json\n' "$WB_RUN_DIR"
     wb_lock_image_vars
   } >"$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$WB_DERIVED_FILE"
+}
+
+# 첫 로그인 진입 경로(P3-05) — 화면이 있는 제품이 있으면 그 화면, 없으면(WorkTalk·WorkMate 단독) OIDC 로그인 진입점.
+wb_login_path() {
+  local products
+  products="$(wb_env_get "$WB_CONFIG_FILE" WORKBASE_PRODUCTS)"
+  if wb_has_product "$products" wiki; then printf '/wiki/'
+  elif wb_has_product "$products" alm; then printf '/alm/'
+  else printf '/oauth2/authorization/keycloak'; fi
 }

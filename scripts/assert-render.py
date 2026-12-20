@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """render-matrix.sh가 부르는 단언 — `docker compose config --format json` 모델을 검사한다(리포 유지용).
 
-인수: model.json services.txt products search mail obs docs tls derived.env versions.lock
+인수: model.json services.txt products search mail obs docs tls derived.env versions.lock secrets.env workbase.env
 """
 import json
 import os
 import sys
 
-model_path, services_path, products, search, mail, obs, docs, tls, derived_path, lock_path = sys.argv[1:11]
+model_path, services_path, products, search, mail, obs, docs, tls, derived_path, lock_path, secrets_path, config_path = sys.argv[1:13]
 model = json.load(open(model_path, encoding="utf-8"))
 services = model.get("services", {})
 active = set(open(services_path, encoding="utf-8").read().split())
@@ -16,6 +16,17 @@ derived = dict(
     for line in open(derived_path, encoding="utf-8")
     if "=" in line and not line.startswith("#")
 )
+def read_env(path):
+    out = {}
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+secrets = read_env(secrets_path)
+config = read_env(config_path)
 errors = []
 
 def err(msg):
@@ -55,9 +66,10 @@ for name in active:
         published = str(p.get("published", ""))
         host_ip = p.get("host_ip", "")
         if name == "web":
-            if published not in {"80", "443"}:
-                err(f"web 게시 포트가 80/443이 아님: {published}")
-            if published == "443" and tls in ("off", "external") and host_ip != "127.0.0.1":
+            want_ports = {config.get("HTTP_PORT", "80"), config.get("HTTPS_PORT", "443")}
+            if published not in want_ports:
+                err(f"web 게시 포트 {published}가 설정 HTTP_PORT/HTTPS_PORT({sorted(want_ports)})와 다름")
+            if published == config.get("HTTPS_PORT", "443") and tls in ("off", "external") and host_ip != "127.0.0.1":
                 err(f"TLS_MODE={tls}인데 443이 루프백이 아닌 곳에 게시됨({host_ip or '0.0.0.0'})")
             continue
         if name == "mail" and published in allowed:
@@ -161,6 +173,67 @@ for name, key in svc_key.items():
     got = int(services[name].get("mem_limit") or 0)
     if want != got:
         err(f"{name}: mem_limit {got} ≠ 사전 점검 표 {key}={table.get(key)}MiB")
+
+# 11) 서비스 간 gRPC 토큰·모드 — 렌더 결과가 비밀값 파일·설정과 같다(호출 셸 환경이 덮지 못함, P1-01)
+tok = secrets.get("PLATFORM_GRPC_TOKEN", "")
+if len(tok.strip()) < 32:
+    err("secrets.env PLATFORM_GRPC_TOKEN이 비었거나 짧음")
+seen_token = 0
+for name in active:
+    env = services[name].get("environment") or {}
+    if "PLATFORM_GRPC_TOKEN" in env:
+        seen_token += 1
+        if env["PLATFORM_GRPC_TOKEN"] != tok:
+            err(f"{name}: PLATFORM_GRPC_TOKEN이 secrets.env 값과 다름")
+    if "PLATFORM_GRPC_AUTH_MODE" in env and env["PLATFORM_GRPC_AUTH_MODE"] != config.get("PLATFORM_GRPC_AUTH_MODE"):
+        err(f"{name}: PLATFORM_GRPC_AUTH_MODE={env['PLATFORM_GRPC_AUTH_MODE']} ≠ 설정 {config.get('PLATFORM_GRPC_AUTH_MODE')}")
+if seen_token == 0:
+    err("PLATFORM_GRPC_TOKEN을 받는 서비스가 없음")
+if (services["org-service"].get("environment") or {}).get("PLATFORM_GRPC_AUTH_MODE") is None:
+    err("org-service에 PLATFORM_GRPC_AUTH_MODE 없음")
+
+# 12) 게이트웨이 헬스 표 — 설치된 것만 주소, 미설치는 빈 값(행 제외). 이관 엔진은 항상 빈 값 (P2-11)
+plist = set(products.split(","))
+want_health = {
+    "WIKI_BACKEND": "wiki" in plist, "COLLABORATION_SERVICE": "wiki" in plist, "ALM_BACKEND": "alm" in plist,
+    "BOARD_SERVICE": "board" in plist, "AGENT_SERVICE": "agent" in plist, "DOCS_BACKEND": docs == "on",
+    "LOKI": obs == "on", "GRAFANA": obs == "on", "MIGRATION_SERVICE": False,
+}
+svc_of = {"WIKI_BACKEND": "wiki-backend", "COLLABORATION_SERVICE": "collaboration-service", "ALM_BACKEND": "alm-backend",
+          "BOARD_SERVICE": "board-service", "AGENT_SERVICE": "agent-service", "DOCS_BACKEND": "docs-backend",
+          "LOKI": "loki", "GRAFANA": "grafana"}
+for key, installed in want_health.items():
+    v = gw.get(f"HEALTH_URL_{key}")
+    if v is None:
+        err(f"gateway HEALTH_URL_{key} 없음(게이트웨이 기본값이 미설치 서비스를 가리킴)")
+    elif installed and not v.startswith(f"http://{svc_of[key]}:"):
+        err(f"gateway HEALTH_URL_{key}={v} (설치됨 — {svc_of[key]} 주소여야 함)")
+    elif not installed and v != "":
+        err(f"gateway HEALTH_URL_{key}={v} (미설치 — 빈 값이어야 함)")
+    if installed and svc_of.get(key) and svc_of[key] not in active:
+        err(f"HEALTH_URL_{key}가 가리키는 {svc_of[key]}가 활성 서비스가 아님")
+
+# 13) 비밀값이 프로세스 인수(command·entrypoint)에 렌더되지 않는다 (P2-02)
+secret_vals = [v for v in secrets.values() if len(v) >= 12]
+for name in active:
+    s = services[name]
+    argv = json.dumps([s.get("command"), s.get("entrypoint")], ensure_ascii=False)
+    for v in secret_vals:
+        if v in argv:
+            err(f"{name}: command/entrypoint에 비밀값이 렌더됨")
+            break
+    if "--requirepass" in argv:
+        err(f"{name}: --requirepass 인수 사용")
+    if "mc alias set" in argv:
+        err(f"{name}: mc alias set(비밀번호 인수) 사용")
+
+# 14) Alloy는 이 프로젝트 컨테이너만 (P2-03)
+if "alloy" in active:
+    alloy_cfg = open(os.path.join(os.environ.get("WB_HOME", "."), "config", "observability", "config.alloy"), encoding="utf-8").read()
+    if 'values = ["com.docker.compose.project=workbase"]' not in alloy_cfg:
+        err("config.alloy: compose 프로젝트 필터 없음")
+    if '".+_default"' in alloy_cfg:
+        err("config.alloy: 다른 프로젝트 망(.+_default)을 긁음")
 
 if errors:
     print("\n".join(errors))

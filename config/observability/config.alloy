@@ -1,9 +1,14 @@
-// Grafana Alloy — 모든 도커 컨테이너 stdout을 발견해 Loki로, 라벨 붙은 컨테이너의 메트릭을 Prometheus로 전달하는 "배달부".
+// Grafana Alloy — 이 설치(compose 프로젝트 workbase)의 컨테이너 stdout을 Loki로, 라벨 붙은 컨테이너의 메트릭을 Prometheus로 전달하는 "배달부".
 // 앱은 Loki를 몰라도 된다(디커플). 새 서비스는 JSON만 뱉으면 자동으로 수집된다.
 
 // 1) 도커 소켓에서 실행 중인 컨테이너 발견.
 discovery.docker "all" {
   host = "unix:///var/run/docker.sock"
+  // 이 설치(compose 프로젝트 workbase)의 컨테이너만 — 같은 호스트의 다른 업무 시스템 로그·메트릭을 모으지 않는다.
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=workbase"]
+  }
 }
 
 // 2) 라벨 정리 — 저 카디널리티만 라벨로(고 카디널리티 필드는 쿼리시 `| json`으로 파싱).
@@ -53,7 +58,7 @@ discovery.relabel "metrics" {
   // compose 기본망(workbase_default) 주소로만 긁는다 — nginx처럼 두 망에 붙은 컨테이너가 망마다 대상이 되지 않게.
   rule {
     source_labels = ["__meta_docker_network_name"]
-    regex         = ".+_default"
+    regex         = "workbase_default"
     action        = "keep"
   }
   // 주소 = 컨테이너 IP + 라벨 포트. 도커 발견은 노출 포트마다 대상을 하나씩 내지만(예: REST+gRPC),

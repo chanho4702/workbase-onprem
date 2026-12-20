@@ -74,7 +74,8 @@ services:
     command:
       - sh
       - -c
-      - ': "$${REDIS_PASSWORD:?}"; exec valkey-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
+      # 비밀번호를 프로세스 인수(--requirepass)에 싣지 않는다 — 호스트 ps에도 보인다. 컨테이너 안 600 설정 파일로 넘긴다.
+      - ': "$${REDIS_PASSWORD:?}"; umask 077; printf "requirepass %s\n" "$$REDIS_PASSWORD" >/tmp/valkey-auth.conf; chown valkey:valkey /tmp/valkey-auth.conf; exec docker-entrypoint.sh valkey-server /tmp/valkey-auth.conf --appendonly yes'
     volumes:
       - valkey-data:/data
     healthcheck:
@@ -114,7 +115,9 @@ services:
     command:
       - |
         set -eu
-        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" >/dev/null
+        # 자격증명은 MC_HOST_<별칭> env로 — 별칭 등록 명령의 인수(프로세스 목록에 보임)로 넘기지 않는다.
+        export MC_HOST_local="http://$${MINIO_ROOT_USER}:$${MINIO_ROOT_PASSWORD}@minio:9000"
+        mc ready local >/dev/null
         for b in $$(echo "$${WB_BUCKETS}" | tr ',' ' '); do mc mb --ignore-existing "local/$${b}"; done
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER}
@@ -205,6 +208,17 @@ services:
       MIGRATION_SERVICE_URI: http://migration-service:9170
       # 설치 제품 — /api/platform/features.products로 화면에 알린다(WORKBASE_PRODUCTS에서 파생).
       PLATFORM_PRODUCTS: ${PLATFORM_PRODUCTS:?PLATFORM_PRODUCTS}
+      # 관리자 헬스 표 대상 — 미설치 제품·옵션은 CLI가 빈 값으로 파생해 행을 없앤다(게이트웨이: 값이 비면 행 제외).
+      # 검색 두 행은 게이트웨이가 SEARCH_MODE에서 스스로 정한다. 이관 엔진은 이 배포판에 없어 항상 비운다.
+      HEALTH_URL_WIKI_BACKEND: ${HEALTH_URL_WIKI_BACKEND?HEALTH_URL_WIKI_BACKEND}
+      HEALTH_URL_COLLABORATION_SERVICE: ${HEALTH_URL_COLLABORATION_SERVICE?HEALTH_URL_COLLABORATION_SERVICE}
+      HEALTH_URL_ALM_BACKEND: ${HEALTH_URL_ALM_BACKEND?HEALTH_URL_ALM_BACKEND}
+      HEALTH_URL_BOARD_SERVICE: ${HEALTH_URL_BOARD_SERVICE?HEALTH_URL_BOARD_SERVICE}
+      HEALTH_URL_AGENT_SERVICE: ${HEALTH_URL_AGENT_SERVICE?HEALTH_URL_AGENT_SERVICE}
+      HEALTH_URL_DOCS_BACKEND: ${HEALTH_URL_DOCS_BACKEND?HEALTH_URL_DOCS_BACKEND}
+      HEALTH_URL_LOKI: ${HEALTH_URL_LOKI?HEALTH_URL_LOKI}
+      HEALTH_URL_GRAFANA: ${HEALTH_URL_GRAFANA?HEALTH_URL_GRAFANA}
+      HEALTH_URL_MIGRATION_SERVICE: ""
       # X-Forwarded-*를 web(고정 IP) 한 곳에서만 믿는다(정규식 원문, CLI 파생).
       GATEWAY_TRUSTED_PROXIES: ${GATEWAY_TRUSTED_PROXIES:?GATEWAY_TRUSTED_PROXIES}
     # 제품 서비스는 의도적으로 depends_on에 없다 — 다운스트림 부재는 라우트 단위 5xx로 격리된다.
