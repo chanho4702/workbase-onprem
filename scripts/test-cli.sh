@@ -381,11 +381,12 @@ mock_kc() {
   return 0
 }
 _wb_kcadm() {
+  echo CALL >>"${KC_LOG}.calls"
   KC_LOG="$KC_LOG" MOCK_KC_CREDS="${MOCK_KC_CREDS:-}" MOCK_KC_ROLE="${MOCK_KC_ROLE:-}" WB_NEWPW="${WB_NEWPW:-}" \
   KCADM_REALM=r WB_ARG1="${2:-}" WB_ARG2="${3:-}" \
     bash -c "set -euo pipefail; $(declare -f mock_kc); kc() { mock_kc \"\$@\"; }; $1" </dev/null
 }
-reset_kc() { rm -f "$KC_LOG" "${KC_LOG}.set"; printf 'ORIGINAL\n' >"${WORK}/admin.pw"; chmod 600 "${WORK}/admin.pw"; }
+reset_kc() { rm -f "$KC_LOG" "${KC_LOG}.set" "${KC_LOG}.calls"; printf 'ORIGINAL\n' >"${WORK}/admin.pw"; chmod 600 "${WORK}/admin.pw"; }
 reset_kc
 MOCK_KC_CREDS=password wb_kc_ensure_admin alice@example.test alice "${WORK}/admin.pw" >/dev/null 2>&1; rc=$?
 [[ $rc == 0 && "$(cat "${WORK}/admin.pw")" == ORIGINAL && ! -s "$KC_LOG" ]] && ok "재실행(KEPT) → 기존 비밀번호 파일 그대로" || bad "KEPT가 파일을 바꿈 (rc=$rc, $(cat "${WORK}/admin.pw" 2>/dev/null || echo 없음))"
@@ -400,6 +401,25 @@ MOCK_KC_CREDS="" wb_kc_ensure_admin alice@example.test alice "${WORK}/admin.pw" 
 reset_kc
 MOCK_KC_CREDS="" MOCK_KC_ROLE=none wb_kc_ensure_admin alice@example.test alice "${WORK}/admin.pw" >/dev/null 2>&1; rc=$?
 [[ $rc == 1 && "$(cat "${WORK}/admin.pw")" != ORIGINAL ]] && ok "설정 뒤 검증 실패 → 실패하되 새 비밀번호는 전달" || bad "설정 뒤 실패 시 전달 (rc=$rc)"
+# 3차: 이전 실행이 남긴 복구 파일(mv 실패 등)은 재실행이 덮거나 지우지 않는다
+reset_kc; printf 'RECOVERY\n' >"${WORK}/.admin.pw.wb-candidate.prev01"
+MOCK_KC_CREDS=password wb_kc_ensure_admin alice@example.test alice "${WORK}/admin.pw" >/dev/null 2>&1; rc=$?
+[[ $rc == 0 && "$(cat "${WORK}/.admin.pw.wb-candidate.prev01" 2>/dev/null)" == RECOVERY ]] && ok "재실행이 이전 복구 파일을 보존" || bad "이전 복구 파일 손실 (rc=$rc)"
+reset_kc; printf 'RECOVERY\n' >"${WORK}/.admin.pw.wb-candidate"
+MOCK_KC_CREDS="" wb_kc_ensure_admin alice@example.test alice "${WORK}/admin.pw" >/dev/null 2>&1; rc=$?
+[[ $rc == 0 && "$(cat "${WORK}/.admin.pw.wb-candidate")" == RECOVERY && "$(cat "${WORK}/admin.pw")" != RECOVERY ]] && ok "옛 형식 복구 파일도 보존, 새 비밀번호는 고유 임시 파일 경유" || bad "옛 형식 복구 파일 (rc=$rc)"
+rm -f "${WORK}/.admin.pw.wb-candidate"*
+# 3차: 디렉터리 대상·비밀번호 생성 실패는 Keycloak에 닿기 전에 거부
+reset_kc; mkdir -p "${WORK}/pwdir"
+MOCK_KC_CREDS="" wb_kc_ensure_admin alice@example.test alice "${WORK}/pwdir" >/dev/null 2>&1; rc=$?
+[[ $rc == 1 && ! -e "${KC_LOG}.calls" && -z "$(ls -A "${WORK}/pwdir")" ]] && ok "--password-file이 디렉터리 → Keycloak 호출 전 거부" || bad "디렉터리 대상 (rc=$rc)"
+ln -sf "${WORK}/admin.pw" "${WORK}/pwlink"
+reset_kc; MOCK_KC_CREDS="" wb_kc_ensure_admin alice@example.test alice "${WORK}/pwlink" >/dev/null 2>&1; rc=$?
+[[ $rc == 1 && ! -e "${KC_LOG}.calls" ]] && ok "--password-file이 링크 → 거부" || bad "링크 대상 (rc=$rc)"
+rm -f "${WORK}/pwlink"
+mkdir -p "${WORK}/nossl"; printf '#!/bin/sh\nexit 1\n' >"${WORK}/nossl/openssl"; chmod +x "${WORK}/nossl/openssl"
+reset_kc; PATH="${WORK}/nossl:${PATH}" MOCK_KC_CREDS="" wb_kc_ensure_admin alice@example.test alice "${WORK}/admin.pw" >/dev/null 2>&1; rc=$?
+[[ $rc == 1 && ! -e "${KC_LOG}.calls" && "$(cat "${WORK}/admin.pw")" == ORIGINAL ]] && ok "비밀번호 생성 실패 → Keycloak 호출 전 실패" || bad "생성 실패 전파 (rc=$rc)"
 unset -f _wb_kcadm mock_kc
 # shellcheck source=../lib/keycloak.sh
 . "${WB_HOME}/lib/keycloak.sh"
@@ -453,9 +473,11 @@ for want in auth-server db-init keycloak postgres; do [[ " $cl " == *" $want "* 
 [[ "$cl" != MISSING* ]] && ok "의존 폐포(auth-server → db-init·keycloak·postgres)" || bad "의존 폐포: $cl"
 [[ "$(wb_service_closure postgres)" == "postgres " || "$(wb_service_closure postgres)" == postgres* ]] && ok "의존 없는 서비스 → 자신만" || bad "postgres 폐포"
 MOCK_PS="postgres|running|healthy|0"
-WB_STATE_SCOPE=postgres wb_wait_healthy 0 >/dev/null 2>&1; expect_rc "up postgres(나머지 정지) → postgres만 보고 준비" 0 $?
-WB_STATE_SCOPE=postgres wb_check_oneshots >/dev/null 2>&1; expect_rc "up postgres → 1회성 작업은 범위 밖" 0 $?
+wb_wait_healthy 0 postgres >/dev/null 2>&1; expect_rc "up postgres(나머지 정지) → postgres만 보고 준비" 0 $?
+wb_check_oneshots postgres >/dev/null 2>&1; expect_rc "up postgres → 1회성 작업은 범위 밖" 0 $?
 wb_wait_healthy 0 >/dev/null 2>&1; expect_rc "범위 없는 판정(전체 up·acceptance)은 그대로 전체" 1 $?
+( export WB_STATE_SCOPE=postgres; wb_wait_healthy 0 ) >/dev/null 2>&1; expect_rc "상속된 WB_STATE_SCOPE=postgres가 전체 판정을 좁히지 못함" 1 $?
+( export WB_STATE_SCOPE=nonexistent; wb_check_oneshots ) >/dev/null 2>&1; expect_rc "상속된 알 수 없는 scope가 1회성 판정을 건너뛰게 하지 못함" 1 $?
 unset MOCK_PS
 
 # R2-P2 doctor 화면 판정은 실행 중 web 컨테이너 이미지로, 증거 없으면 인수 실패
@@ -524,6 +546,28 @@ read -r pass fail <"${WORK}/sub.counts"
   [[ $rc == 1 && "$(paste -sd, "$UPS")" == "up:77,up:5" && "$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID)" == 5 ]] \
     && ok "부트스트랩 대기 실패 → 설정·실행 중 org-service 모두 이전 값(5)으로" || bad "부트스트랩 되돌림 (rc=$rc ups=$(paste -sd, "$UPS"))"
   grep -q '기록됐을 수 있습니다' "${WORK}/boot.out" && ok "이미 기동했을 때 DB 부여 가능성을 따로 알림" || bad "DB 변경 구분 안내 없음"
+  # 3차: compose up 자체가 비정상 종료(옛 컨테이너가 지워졌을 수 있음) → 이전 값으로 다시 띄움
+  : >"$UPS"; n_up=0
+  wb_compose() { [[ "$1" == up ]] || return 0; n_up=$((n_up + 1)); echo "up:$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID)" >>"$UPS"; [[ $n_up -gt 1 ]]; }
+  wb_wait_healthy() { return 0; }
+  ( cmd_admin bootstrap --email a@example.test ) >"${WORK}/boot.out" 2>&1; rc=$?
+  [[ $rc == 1 && "$(paste -sd, "$UPS")" == "up:77,up:5" ]] && ! grep -q '바뀌지 않았습니다' "${WORK}/boot.out" \
+    && ok "재생성 시도 실패 → 이전 값으로 재생성, '변경 없음'이라 하지 않음" || bad "재생성 시도 실패 (rc=$rc ups=$(paste -sd, "$UPS"))"
+  # 3차: 렌더 실패(재생성 시도 전) → 컨테이너 안 건드리고 변경 없음 안내
+  : >"$UPS"; wb_compose_check() { return 1; }
+  ( cmd_admin bootstrap --email a@example.test ) >"${WORK}/boot.out" 2>&1; rc=$?
+  [[ $rc == 1 && ! -s "$UPS" && "$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID)" == 5 ]] && grep -q '시도하지 않았습니다' "${WORK}/boot.out" \
+    && ok "렌더 실패 → 재생성 없음, 설정 복원, 변경 없음 안내" || bad "렌더 실패 경로 (rc=$rc)"
+  wb_compose_check() { :; }
+  # 3차: 설정 복원 실패 → 실패한 id로 org-service를 다시 띄우지 않음
+  : >"$UPS"
+  eval "$(declare -f wb_env_set | sed '1s/^wb_env_set/_orig_env_set/')"
+  wb_env_set() { [[ "$2" == PLATFORM_BOOTSTRAP_ADMIN_ID && "$3" == 5 ]] && return 1; _orig_env_set "$@"; }
+  wb_compose() { [[ "$1" == up ]] && echo "up:$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID)" >>"$UPS"; return 0; }
+  n_wait=0; wb_wait_healthy() { n_wait=$((n_wait + 1)); [[ $n_wait -gt 1 ]]; }
+  ( cmd_admin bootstrap --email a@example.test ) >"${WORK}/boot.out" 2>&1; rc=$?
+  [[ $rc == 1 && "$(paste -sd, "$UPS")" == "up:77" ]] && grep -q '설정 되돌리기 실패' "${WORK}/boot.out" && ! grep -q '이전 값(.*)으로 다시 띄웠습니다' "${WORK}/boot.out" \
+    && ok "설정 복원 실패 → 재생성·'복원' 보고 없이 실패" || bad "설정 복원 실패 경로 (rc=$rc ups=$(paste -sd, "$UPS"))"
   for sub in status check; do
     sed -n '/^cmd_grpc/,/^}/p' "${WB_HOME}/bin/workbase" | grep -A2 -E "^    ${sub}\)" | grep -q 'wb_lock' && ok "잠금: grpc ${sub}" || bad "잠금 없음: grpc ${sub}"
   done
