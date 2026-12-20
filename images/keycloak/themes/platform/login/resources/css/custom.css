@@ -1,0 +1,86 @@
+/* myFront(MUI) 톤에 맞춘 Keycloak 로그인 오버라이드.
+   keycloak.v2 = PatternFly v5 마크업. 실제 셀렉터 기준으로 작성.
+   스틸 블루 브랜드(#1B66C9), 배경은 Login.tsx와 동일한 radial gradient. */
+
+/* 배경: keycloak.v2는 body#keycloak-bg 에 배경을 칠한다 */
+body#keycloak-bg,
+html {
+  background: radial-gradient(ellipse at 50% 50%, #EAF2FC, #FFFFFF) no-repeat fixed !important;
+  background-color: #FFFFFF !important;
+}
+body {
+  font-family: "Pretendard Variable", Pretendard, "Noto Sans KR", -apple-system,
+    "Segoe UI", Roboto, Inter, sans-serif !important;
+}
+
+/* 로그인 카드 = .pf-v5-c-login__main */
+.pf-v5-c-login__main {
+  border: 1px solid #DFE3E8 !important;
+  border-radius: 16px !important;
+  box-shadow: rgba(5, 29, 64, 0.06) 0px 5px 15px 0px,
+    rgba(5, 29, 64, 0.05) 0px 15px 35px -5px !important;
+  overflow: hidden !important;
+}
+.pf-v5-c-login__main-header,
+.pf-v5-c-login__main-body,
+.pf-v5-c-login__main-footer {
+  padding-left: 2rem !important;
+  padding-right: 2rem !important;
+}
+.pf-v5-c-login__main-header { padding-top: 2rem !important; }
+.pf-v5-c-login__main-footer { padding-bottom: 2rem !important; }
+
+/* 제목 */
+.pf-v5-c-login__main-header .pf-v5-c-title,
+#kc-page-title {
+  color: #124FA3 !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.01em !important;
+}
+
+/* 상단 헤더(로고/realm명) */
+.pf-v5-c-login__header { margin-bottom: 1rem !important; }
+
+/* 입력 필드 */
+.pf-v5-c-form-control,
+.pf-v5-c-form-control input,
+input.pf-v5-c-form-control {
+  border-radius: 8px !important;
+}
+.pf-v5-c-form-control:focus-within,
+input.pf-v5-c-form-control:focus {
+  --pf-v5-c-form-control--BorderColor: #1B66C9 !important;
+  border-color: #1B66C9 !important;
+  box-shadow: 0 0 0 3px rgba(27, 102, 201, 0.2) !important;
+}
+
+/* 기본(로그인) 버튼 */
+.pf-v5-c-button.pf-m-primary,
+#kc-login {
+  --pf-v5-c-button--m-primary--BackgroundColor: #1B66C9 !important;
+  --pf-v5-c-button--m-primary--hover--BackgroundColor: #124FA3 !important;
+  --pf-v5-c-button--m-primary--active--BackgroundColor: #0C3B7D !important;
+  background-color: #1B66C9 !important;
+  border-radius: 8px !important;
+  font-weight: 600 !important;
+}
+.pf-v5-c-button.pf-m-primary:hover,
+#kc-login:hover {
+  background-color: #124FA3 !important;
+}
+.pf-v5-c-button.pf-m-primary:active,
+#kc-login:active {
+  background-color: #0C3B7D !important;
+}
+
+/* 링크 + 소셜 로그인 버튼 라운드 통일 */
+a,
+.pf-v5-c-login__main-footer-links a {
+  color: #124FA3 !important;
+}
+a:hover { color: #0C3B7D !important; }
+
+#kc-social-providers a,
+.pf-v5-c-login__main-footer-links li a {
+  border-radius: 8px !important;
+}

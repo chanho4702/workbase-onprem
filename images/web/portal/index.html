@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>WorkBase</title>
+<style>
+  :root { --ink:#121826; --accent:#4F63D8; --bg:#F8F9FB; --line:#E3E6EC; --muted:#5B6475; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Noto Sans KR","Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:1.25rem 2rem; border-bottom:1px solid var(--line); background:#fff; font-weight:700; letter-spacing:-.01em; }
+  main { max-width:56rem; margin:2.5rem auto; padding:0 1.5rem; }
+  h1 { font-size:1.5rem; margin:0 0 .25rem; }
+  p.lead { color:var(--muted); margin:0 0 2rem; }
+  ul { list-style:none; padding:0; margin:0; display:grid; gap:1rem; grid-template-columns:repeat(auto-fill,minmax(15rem,1fr)); }
+  li a, li div { display:block; padding:1.25rem; background:#fff; border:1px solid var(--line); border-radius:12px; color:inherit; text-decoration:none; height:100%; }
+  li a:hover, li a:focus-visible { border-color:var(--accent); outline:none; }
+  li strong { display:block; font-size:1.05rem; margin-bottom:.25rem; }
+  li span { color:var(--muted); font-size:.9rem; }
+  .note { margin-top:2rem; color:var(--muted); font-size:.85rem; }
+</style>
+</head>
+<body>
+<header>WorkBase</header>
+<main>
+  <h1>앱</h1>
+  <p class="lead">이 서버에 설치된 제품입니다.</p>
+  <ul id="apps" aria-live="polite"></ul>
+  <p class="note" id="note"></p>
+</main>
+<script>
+  // 설치 제품 목록은 web 컨테이너가 기동 때 쓴다(/workbase-products.json, WORKBASE_PRODUCTS에서 파생). 로그인은 각 앱이 Keycloak으로 보낸다.
+  var CATALOG = {
+    wiki:  { name: "WorkPage", desc: "위키·문서", href: "/wiki/" },
+    alm:   { name: "WorkTrack", desc: "이슈·프로젝트", href: "/alm/" },
+    board: { name: "WorkTalk", desc: "게시판", href: null },
+    agent: { name: "WorkMate", desc: "AI 에이전트", href: null }
+  };
+  fetch("/workbase-products.json", { cache: "no-store" })
+    .then(function (r) { return r.json(); })
+    .then(function (cfg) {
+      var ul = document.getElementById("apps"), pending = [];
+      (cfg.products || []).forEach(function (key) {
+        var app = CATALOG[key]; if (!app) return;
+        var li = document.createElement("li"), box = document.createElement(app.href ? "a" : "div");
+        if (app.href) box.href = app.href; else pending.push(app.name);
+        var s = document.createElement("strong"); s.textContent = app.name;
+        var d = document.createElement("span"); d.textContent = app.href ? app.desc : app.desc + " — 화면 준비 중";
+        box.appendChild(s); box.appendChild(d); li.appendChild(box); ul.appendChild(li);
+      });
+      if (pending.length) {
+        document.getElementById("note").textContent =
+          pending.join(", ") + " 화면은 포털 정식판에서 제공됩니다(지금은 API만 동작). 이 페이지는 임시 앱 런처입니다.";
+      }
+    })
+    .catch(function () { document.getElementById("note").textContent = "제품 목록을 읽지 못했습니다."; });
+</script>
+</body>
+</html>

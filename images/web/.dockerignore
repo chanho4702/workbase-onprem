@@ -1,0 +1,5 @@
+*
+!conf/
+!docker-entrypoint.d/
+!portal/
+!placeholder/
