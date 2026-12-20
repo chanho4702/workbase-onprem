@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.sh text eol=lf
+install.sh text eol=lf
+bin/* text eol=lf
+lib/* text eol=lf
+images/**/docker-entrypoint.d/* text eol=lf
+*.jar binary
+*.png binary

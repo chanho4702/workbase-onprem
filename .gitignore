@@ -1,0 +1,14 @@
+# 비밀값·설치 산출물 — 이 리포에는 절대 커밋하지 않는다
+secrets.env
+*.secrets.env
+answers*.env
+.env
+*.pem
+*.key
+*.crt
+*.p12
+backups/
+/run/
+/out/
+# 로컬 렌더 검증 산출물
+/tests/render/out/
