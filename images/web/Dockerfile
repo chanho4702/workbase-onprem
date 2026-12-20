@@ -5,7 +5,8 @@
 #   ghcr.io/chanho4702/wiki-front-dist · alm-front-dist · myfront-dist   (versions.lock의 dist 항목)
 # 빌드 인자를 주지 않으면 아래 자리 표시 스테이지를 쓴다 — 포털은 내장 앱 런처, 위키·ALM은 "화면 미포함" 안내.
 # (BuildKit은 FROM의 인자가 앞선 스테이지 이름이면 그 스테이지를 쓴다.)
-ARG NGINX_IMAGE=docker.io/library/nginx:1.27.5-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+# 베이스 이미지는 versions.lock(nginx-base)이 정본이다 — 기본값을 두지 않는다(CLI·CI가 lock에서 넘긴다).
+ARG NGINX_IMAGE
 ARG PORTAL_DIST=builtin-portal
 ARG WIKI_DIST=missing-ui
 ARG ALM_DIST=missing-ui

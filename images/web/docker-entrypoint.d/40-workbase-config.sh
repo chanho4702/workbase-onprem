@@ -56,8 +56,9 @@ HTTPS_SUFFIX=""
 [ "$WB_HTTPS_PORT" = 443 ] || HTTPS_SUFFIX=":$WB_HTTPS_PORT"
 case "$WB_TLS_MODE" in
   provided|selfsigned)
-    [ -s /etc/workbase/tls/fullchain.pem ] && [ -s /etc/workbase/tls/privkey.pem ] \
-      || die "TLS_MODE=$WB_TLS_MODE인데 /etc/workbase/tls/{fullchain.pem,privkey.pem}이 없다"
+    if [ ! -s /etc/workbase/tls/fullchain.pem ] || [ ! -s /etc/workbase/tls/privkey.pem ]; then
+      die "TLS_MODE=$WB_TLS_MODE인데 /etc/workbase/tls/{fullchain.pem,privkey.pem}이 없다"
+    fi
     cat >"$OUT/listen.conf" <<'EOF'
 listen 443 ssl;
 http2 on;

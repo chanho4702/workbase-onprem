@@ -12,7 +12,7 @@ wb_lock_load() {
   while read -r key src img tag dig prof extra; do
     [[ -z "$key" || "$key" == \#* || "$key" == *=* ]] && continue
     [[ -n "$prof" && -z "$extra" ]] || wb_die "versions.lock 형식 오류(열 6개여야 함): ${key}"
-    case "$src" in pull|build|dist|asset) ;; *) wb_die "versions.lock: ${key} 출처가 틀렸습니다(${src})" ;; esac
+    case "$src" in pull|build|base|dist|asset) ;; *) wb_die "versions.lock: ${key} 출처가 틀렸습니다(${src})" ;; esac
     LOCK_KEYS+=("$key")
     LOCK_SRC[$key]="$src"; LOCK_IMG[$key]="$img"; LOCK_TAG[$key]="$tag"; LOCK_DIGEST[$key]="$dig"; LOCK_PROF[$key]="$prof"
   done <"$file"
@@ -20,6 +20,11 @@ wb_lock_load() {
 
 wb_lock_var() { local k="${1//-/_}"; printf '%s_IMAGE' "${k^^}"; }
 wb_lock_ref() { printf '%s:%s' "${LOCK_IMG[$1]}" "${LOCK_TAG[$1]}"; }
+# digest가 있으면 태그@digest로 고정한 참조(빌드 베이스 이미지용).
+wb_lock_pinned_ref() {
+  if [[ "${LOCK_DIGEST[$1]}" != - ]]; then printf '%s:%s@%s' "${LOCK_IMG[$1]}" "${LOCK_TAG[$1]}" "${LOCK_DIGEST[$1]}"
+  else wb_lock_ref "$1"; fi
+}
 
 # 활성 프로필(쉼표)에 비춰 이 키가 필요한가. core는 항상.
 wb_lock_needed() {
@@ -77,38 +82,74 @@ wb_input_available() {
   fi
 }
 
-# 자체 이미지 빌드(M1: 아직 발행 전이라 설치 머신에서 만든다). WB_ALLOW_MISSING_UI=1이면 화면 dist가 없어도 자리 표시로 빌드.
+# 자체 이미지 빌드(M1: 아직 발행 전이라 설치 머신에서 만든다).
+# 빌드 입력(베이스 이미지·dist·테마·빌드 컨텍스트 내용·릴리스)의 지문을 라벨 io.workbase.build-key에 남기고,
+# 기존 이미지의 지문이 지금 입력과 같을 때만 재사용한다(P2-07 — 화면 누락본·다른 제품 조합 이미지를 재사용하지 않는다).
+# 하나라도 실패하면 1(P2-06 — 호출자가 `||`로 받아도 중간 실패가 묻히지 않게 단계마다 명시적으로 돌려준다).
 wb_images_build() {
-  local active k ref
+  local active k ref rc=0
   active="$(wb_active_profiles)"
   for k in "${LOCK_KEYS[@]}"; do
     [[ "${LOCK_SRC[$k]}" == build ]] || continue
     wb_lock_needed "$k" "$active" || continue
     ref="$(wb_lock_ref "$k")"
-    if [[ "${WB_FORCE_BUILD:-0}" != 1 ]] && docker image inspect "$ref" >/dev/null 2>&1; then
-      wb_dim "이미 있음: ${ref}"; continue
-    fi
     case "$k" in
-      web)        _wb_build_web "$ref" "$active" ;;
-      keycloak)   _wb_build_keycloak "$ref" ;;
-      opensearch) wb_dim "build ${ref}"; DOCKER_BUILDKIT=1 docker build -q -t "$ref" "${WB_HOME}/images/opensearch" >/dev/null ;;
-      *) wb_die "빌드 방법을 모르는 자체 이미지: ${k}" ;;
+      web)        _wb_build_web "$ref" "$active" || rc=1 ;;
+      keycloak)   _wb_build_keycloak "$ref" || rc=1 ;;
+      opensearch) _wb_build_simple "$ref" opensearch "OPENSEARCH_IMAGE=$(wb_lock_pinned_ref opensearch-base)" || rc=1 ;;
+      *) wb_err "빌드 방법을 모르는 자체 이미지: ${k}"; rc=1 ;;
     esac
   done
+  return "$rc"
+}
+
+# 빌드 컨텍스트 내용 지문.
+_wb_context_hash() {
+  (cd "${WB_HOME}/images/$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+}
+
+# 기존 이미지 재사용 여부 — 지문이 같고 강제 빌드가 아닐 때만.
+_wb_build_reusable() {
+  local ref="$1" key="$2" have
+  [[ "${WB_FORCE_BUILD:-0}" == 1 ]] && return 1
+  have="$(docker image inspect -f '{{index .Config.Labels "io.workbase.build-key"}}' "$ref" 2>/dev/null)" || return 1
+  [[ "$have" == "$key" ]]
+}
+
+# docker build 실행 + 라벨 확인. 인수: ref 디렉터리 지문 [--build-arg …].
+_wb_docker_build() {
+  local ref="$1" dir="$2" key="$3"; shift 3
+  wb_dim "build ${ref}"
+  if ! DOCKER_BUILDKIT=1 docker build -q -t "$ref" \
+      --label "io.workbase.release=$(wb_release_version)" --label "io.workbase.build-key=${key}" \
+      "$@" "${WB_HOME}/images/${dir}" >/dev/null; then
+    wb_err "이미지 빌드 실패: ${ref}"; return 1
+  fi
+  _wb_build_reusable "$ref" "$key" || { wb_err "빌드한 이미지의 지문이 맞지 않습니다: ${ref}"; return 1; }
+}
+
+_wb_build_simple() {
+  local ref="$1" dir="$2" arg="$3" key
+  key="$(printf '%s|%s|%s' "$(wb_release_version)" "$arg" "$(_wb_context_hash "$dir")" | sha256sum | cut -c1-32)"
+  if _wb_build_reusable "$ref" "$key"; then wb_dim "이미 있음(입력 동일): ${ref}"; return 0; fi
+  _wb_docker_build "$ref" "$dir" "$key" --build-arg "$arg"
 }
 
 _wb_build_web() {
-  local ref="$1" active="$2" missing=() args=() pair k stage
+  local ref="$1" active="$2" missing=() args=() pair k stage key inputs
+  args+=(--build-arg "NGINX_IMAGE=$(wb_lock_pinned_ref nginx-base)")
+  inputs="nginx=$(wb_lock_pinned_ref nginx-base)"
   for pair in "wiki-front-dist:WIKI_DIST" "alm-front-dist:ALM_DIST" "myfront-dist:PORTAL_DIST"; do
     k="${pair%%:*}"; stage="${pair##*:}"
-    if ! wb_lock_needed "$k" "$active"; then continue; fi
+    if ! wb_lock_needed "$k" "$active"; then inputs+="|${k}=unused"; continue; fi
     if wb_input_available "$k"; then
-      args+=(--build-arg "${stage}=$(wb_lock_ref "$k")")
+      # 지문에는 digest까지 넣는다 — 같은 태그를 다시 발행해도 lock digest가 바뀌면 다시 빌드한다.
+      args+=(--build-arg "${stage}=$(wb_lock_ref "$k")"); inputs+="|${k}=$(wb_lock_pinned_ref "$k")"
     elif [[ "$k" == myfront-dist ]]; then
       # 포털은 myFront 온프렘 모드(소스 리포 S3)가 나오기 전까지 내장 런처를 쓴다 — 마케팅 사이트를 고객 서버에 싣지 않는다.
-      wb_dim "포털: 내장 앱 런처 사용(myFront 온프렘 모드 미발행)"
+      wb_dim "포털: 내장 앱 런처 사용(myFront 온프렘 모드 미발행)"; inputs+="|${k}=builtin"
     else
-      missing+=("$k")
+      missing+=("$k"); inputs+="|${k}=missing"
     fi
   done
   if [[ ${#missing[@]} -gt 0 ]]; then
@@ -120,23 +161,25 @@ _wb_build_web() {
       return 1
     fi
   fi
-  wb_dim "build ${ref}"
-  DOCKER_BUILDKIT=1 docker build -q -t "$ref" \
-    --label "io.workbase.release=$(wb_release_version)" \
-    --label "io.workbase.missing-ui=${missing[*]:-none}" \
-    "${args[@]}" "${WB_HOME}/images/web" >/dev/null
+  key="$(printf '%s|%s|%s' "$(wb_release_version)" "$inputs" "$(_wb_context_hash web)" | sha256sum | cut -c1-32)"
+  if _wb_build_reusable "$ref" "$key"; then wb_dim "이미 있음(입력 동일): ${ref}"; return 0; fi
+  _wb_docker_build "$ref" web "$key" --label "io.workbase.missing-ui=${missing[*]:-none}" "${args[@]}"
 }
 
 _wb_build_keycloak() {
-  local ref="$1" args=()
+  local ref="$1" args=() inputs key
+  args+=(--build-arg "KEYCLOAK_IMAGE=$(wb_lock_pinned_ref keycloak-base)" --build-arg "FETCH_IMAGE=$(wb_lock_pinned_ref alpine-base)")
+  inputs="kc=$(wb_lock_pinned_ref keycloak-base)|fetch=$(wb_lock_pinned_ref alpine-base)"
   if wb_input_available keycloak-theme; then
     args+=(--build-arg "THEME_JAR_URL=${LOCK_IMG[keycloak-theme]}" --build-arg "THEME_JAR_SHA256=${LOCK_DIGEST[keycloak-theme]#sha256:}" --build-arg "LOGIN_THEME=platform-react")
+    inputs+="|theme=${LOCK_IMG[keycloak-theme]}@${LOCK_DIGEST[keycloak-theme]}"
   else
     wb_warn "로그인 테마 jar가 아직 발행되지 않았습니다(S5) — 기본 CSS 테마(platform)로 빌드합니다."
+    inputs+="|theme=builtin"
   fi
-  wb_dim "build ${ref}"
-  DOCKER_BUILDKIT=1 docker build -q -t "$ref" --label "io.workbase.release=$(wb_release_version)" \
-    "${args[@]}" "${WB_HOME}/images/keycloak" >/dev/null
+  key="$(printf '%s|%s|%s' "$(wb_release_version)" "$inputs" "$(_wb_context_hash keycloak)" | sha256sum | cut -c1-32)"
+  if _wb_build_reusable "$ref" "$key"; then wb_dim "이미 있음(입력 동일): ${ref}"; return 0; fi
+  _wb_docker_build "$ref" keycloak "$key" "${args[@]}"
 }
 
 # 필요한 이미지가 로컬에 전부 있는가(up 직전). 없으면 받는 명령을 안내하고 실패 — 자동 pull 하지 않는다.
@@ -165,7 +208,7 @@ wb_images_list() {
     ref="$(wb_lock_ref "$k")"
     if ! wb_lock_needed "$k" "$active"; then state="미사용"
     elif [[ "${LOCK_TAG[$k]}" == TBD ]]; then state="미발행"
-    elif [[ "${LOCK_SRC[$k]}" == asset ]]; then state="입력"
+    elif [[ "${LOCK_SRC[$k]}" == asset || "${LOCK_SRC[$k]}" == base ]]; then state="빌드입력"
     elif docker image inspect "$ref" >/dev/null 2>&1; then state="있음"
     else state="없음"; fi
     printf '%-16s %-6s %-8s %s\n' "$k" "${LOCK_SRC[$k]}" "$state" "$ref"

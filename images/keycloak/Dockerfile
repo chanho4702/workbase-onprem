@@ -5,8 +5,9 @@
 #   THEME_JAR_URL·THEME_JAR_SHA256을 주면 React 테마(platform-react) jar를 providers에 넣고 기본 테마로 쓴다(소스 리포 S5 릴리스 자산).
 #   주지 않으면 이 리포의 CSS 테마(platform, keycloak.v2 확장)를 쓴다.
 # realm은 이미지에 넣지 않는다 — CLI가 도메인·realm 이름·구글 사용 여부로 렌더해 읽기 전용으로 붙인다(비밀값은 import 때 env 치환).
-ARG KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.0.8@sha256:09a381c715ab0b111835b70f2905955274843a219c6f27efb348e4d9f4086858
-ARG FETCH_IMAGE=docker.io/library/alpine:3.20.3
+# 베이스 이미지는 versions.lock(keycloak-base·alpine-base)이 정본이다 — 기본값을 두지 않는다.
+ARG KEYCLOAK_IMAGE
+ARG FETCH_IMAGE
 
 FROM ${FETCH_IMAGE} AS theme
 ARG THEME_JAR_URL=""
