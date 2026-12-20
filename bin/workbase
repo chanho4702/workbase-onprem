@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# workbase — WorkBase 온프렘 관리 CLI. 서브커맨드 디스패치만 하고 로직은 lib/에 있다.
+set -Eeuo pipefail
+
+_self="${BASH_SOURCE[0]}"
+while [[ -L "$_self" ]]; do
+  _dir="$(cd -P "$(dirname "$_self")" && pwd)"
+  _self="$(readlink "$_self")"
+  [[ "$_self" != /* ]] && _self="${_dir}/${_self}"
+done
+WB_HOME="$(cd -P "$(dirname "$_self")/.." && pwd)"
+export WB_HOME
+
+# shellcheck source=../lib/common.sh
+. "${WB_HOME}/lib/common.sh"
+# shellcheck source=../lib/schema.sh
+. "${WB_HOME}/lib/schema.sh"
+# shellcheck source=../lib/secrets.sh
+. "${WB_HOME}/lib/secrets.sh"
+# shellcheck source=../lib/images.sh
+. "${WB_HOME}/lib/images.sh"
+# shellcheck source=../lib/products.sh
+. "${WB_HOME}/lib/products.sh"
+# shellcheck source=../lib/tls.sh
+. "${WB_HOME}/lib/tls.sh"
+# shellcheck source=../lib/keycloak.sh
+. "${WB_HOME}/lib/keycloak.sh"
+# shellcheck source=../lib/compose.sh
+. "${WB_HOME}/lib/compose.sh"
+# shellcheck source=../lib/grpc.sh
+. "${WB_HOME}/lib/grpc.sh"
+# shellcheck source=../lib/doctor.sh
+. "${WB_HOME}/lib/doctor.sh"
+# shellcheck source=../lib/preflight.sh
+. "${WB_HOME}/lib/preflight.sh"
+
+usage() {
+  cat <<EOF
+workbase $(wb_release_version) — WorkBase 온프렘 관리 CLI
+
+사용법: workbase <명령> [옵션]
+
+  up [서비스…]          설정·비밀값 검사 → 파생값 재계산 → 이미지 확인 → 기동 → healthy 대기
+  down                  컨테이너 정지(데이터·볼륨 보존)
+  restart <서비스…>     재생성(설정 반영)
+  status [--json]       릴리스·제품·모드·서비스 상태
+  logs [서비스] [-f] [--since 10m]
+  doctor [--acceptance] 런타임 진단(인수 스모크)
+  config check          설정 검증 + compose 렌더 검사(값은 출력하지 않음)
+  config show           비밀 아닌 설정·파생값 보기
+  admin create --email <e> [--username <u>] [--password-file <f>]
+                        Keycloak에 첫 관리자 계정 생성(임시 비밀번호, 최초 로그인 때 변경)
+  admin bootstrap --email <e>
+                        그 사람이 한 번 로그인한 뒤 org 전역 관리자(GLOBAL ADMIN)로 지정
+  grpc status|check|monitor|enforce
+                        서비스 간 gRPC 토큰 검사 모드(monitor → 경고 0 확인 → enforce)
+  images pull|build [--force]|list
+  compose <인수…>       탈출구 — 올바른 파일·env로 docker compose 실행
+  version
+
+아직(거짓 성공 없이 종료 코드 3으로 끝남):
+  upgrade · rollback · backup · restore · bundle · load  (M2·M3)
+  products add|remove · reconfigure · tls renew · secrets rotate · uninstall · license  (M3)
+EOF
+}
+
+need_root() {
+  wb_is_root || [[ -n "${WORKBASE_CONFIG_DIR:-}" ]] || wb_die "root 권한이 필요합니다(sudo workbase …)."
+}
+
+cmd_up() {
+  need_root; wb_lock
+  wb_prepare
+  wb_compose_check || wb_die "compose 렌더 실패"
+  wb_images_verify || exit 1
+  wb_step "기동"
+  wb_compose up -d --no-build --pull never --remove-orphans "$@"
+  wb_wait_healthy "${WB_UP_TIMEOUT:-900}" || { wb_check_oneshots || true; exit 1; }
+  wb_check_oneshots || exit 1
+  wb_ok "모든 서비스가 준비됐습니다 — $(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PUBLIC_URL)"
+}
+
+cmd_status() {
+  local json=0; [[ "${1:-}" == --json ]] && json=1
+  wb_schema_load; wb_lock_load
+  if [[ $json == 1 ]]; then
+    wb_compose ps --format json
+    return
+  fi
+  printf '릴리스       %s\n' "$(wb_release_version)"
+  printf '공개 URL     %s\n' "$(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PUBLIC_URL)"
+  printf '제품         %s\n' "$(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PRODUCTS)"
+  printf '프로필       %s\n' "$(wb_env_get "$WB_DERIVED_FILE" COMPOSE_PROFILES)"
+  printf '검색/메일    %s / %s\n' "$(wb_env_get "$WB_CONFIG_FILE" SEARCH_MODE)" "$(wb_env_get "$WB_CONFIG_FILE" MAIL_MODE)"
+  printf 'TLS          %s\n' "$(wb_env_get "$WB_CONFIG_FILE" TLS_MODE)"
+  printf 'gRPC 검사    %s\n' "$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_GRPC_AUTH_MODE)"
+  printf '\n'
+  wb_compose ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.Image}}'
+}
+
+cmd_config() {
+  local sub="${1:-check}"
+  case "$sub" in
+    check)
+      wb_prepare
+      wb_compose_check && wb_ok "설정·compose 렌더 정상(제품: $(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PRODUCTS), 프로필: $(wb_env_get "$WB_DERIVED_FILE" COMPOSE_PROFILES))" ;;
+    show)
+      wb_schema_load
+      printf '# %s\n' "$WB_CONFIG_FILE"
+      grep -E '^[A-Z][A-Z0-9_]*=' "$WB_CONFIG_FILE" || true
+      printf '\n# %s (파생)\n' "$WB_DERIVED_FILE"
+      grep -E '^[A-Z][A-Z0-9_]*=' "$WB_DERIVED_FILE" 2>/dev/null || true
+      printf '\n# %s — 값은 표시하지 않습니다\n' "$WB_SECRETS_FILE"
+      local k
+      while read -r k; do printf '%s=%s\n' "$k" "$(wb_mask "$(wb_env_get "$WB_SECRETS_FILE" "$k")")"; done < <(wb_env_keys "$WB_SECRETS_FILE") ;;
+    set) wb_not_yet "config set" "M3 — 지금은 ${WB_CONFIG_FILE}을 고친 뒤 'workbase config check' → 'workbase up'" ;;
+    *) wb_die "config check|show" ;;
+  esac
+}
+
+cmd_admin() {
+  local sub="${1:-}"; shift || true
+  local email="" username="" pwfile=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --email) email="$2"; shift 2 ;;
+      --username) username="$2"; shift 2 ;;
+      --password-file) pwfile="$2"; shift 2 ;;
+      *) wb_die "모르는 옵션: $1" ;;
+    esac
+  done
+  [[ -n "$email" ]] || wb_die "--email이 필요합니다"
+  need_root
+  wb_schema_load
+  case "$sub" in
+    create)
+      local out rc=0
+      out="$(wb_kc_create_admin "$email" "$username")" || rc=$?
+      [[ $rc -eq 2 ]] && return 0
+      [[ $rc -eq 0 ]] || exit "$rc"
+      local u="${out%%$'\t'*}" p="${out#*$'\t'}"
+      if [[ -n "$pwfile" ]]; then
+        (umask 077; printf '%s\n' "$p" >"$pwfile")
+        wb_ok "Keycloak 관리자 '${u}' 생성 — 임시 비밀번호는 ${pwfile}(권한 600)에 썼습니다. 확인 후 지우세요."
+      elif [[ -w /dev/tty ]]; then
+        printf '\n  Keycloak 관리자 계정: %s\n  임시 비밀번호(한 번만 표시, 최초 로그인 때 변경): %s\n\n' "$u" "$p" >/dev/tty
+      else
+        wb_warn "TTY가 없어 임시 비밀번호를 표준출력으로 냅니다 — 로그에 남지 않게 주의하세요."
+        printf '%s\t%s\n' "$u" "$p"
+      fi
+      wb_info "다음: $(wb_env_get "$WB_DERIVED_FILE" PLATFORM_PUBLIC_URL)/wiki/ (또는 /alm/)에서 한 번 로그인 → 'workbase admin bootstrap --email ${email}'" ;;
+    bootstrap)
+      local id
+      id="$(wb_auth_user_id_by_email "$email" | tr -d '[:space:]')"
+      [[ -n "$id" ]] || wb_die "auth 사용자가 없습니다 — ${email}로 먼저 한 번 로그인하세요(승인 대기 화면이 보이면 정상)."
+      wb_env_set "$WB_CONFIG_FILE" PLATFORM_BOOTSTRAP_ADMIN_ID "$id"
+      wb_prepare
+      wb_compose up -d --no-build --pull never --no-deps org-service >/dev/null
+      wb_wait_healthy 300
+      wb_ok "첫 관리자 지정: auth id ${id}(${email}) — org-service가 GLOBAL ADMIN을 부여하고 승인 대기를 해제합니다. 다시 로그인하세요." ;;
+    *) wb_die "admin create|bootstrap" ;;
+  esac
+}
+
+cmd_grpc() {
+  local sub="${1:-status}"
+  wb_schema_load
+  case "$sub" in
+    status) printf 'PLATFORM_GRPC_AUTH_MODE=%s, 최근 10분 경고 %s건\n' "$(wb_env_get "$WB_CONFIG_FILE" PLATFORM_GRPC_AUTH_MODE)" "$(wb_grpc_warnings 10m)" ;;
+    check)  wb_grpc_check "${2:-120}" ;;
+    monitor) need_root; wb_lock; wb_lock_load; wb_grpc_set_mode monitor ;;
+    enforce)
+      need_root; wb_lock; wb_lock_load
+      wb_grpc_check "${2:-120}" || wb_die "경고가 있어 enforce로 올리지 않았습니다."
+      wb_grpc_set_mode enforce
+      sleep 30
+      local n; n="$(wb_grpc_warnings 60s)"
+      [[ "$n" == 0 ]] || wb_warn "enforce 직후 경고 ${n}건 — 거부된 호출이 있습니다. 되돌리기: workbase grpc monitor" ;;
+    *) wb_die "grpc status|check|monitor|enforce" ;;
+  esac
+}
+
+cmd_images() {
+  local sub="${1:-list}"; shift || true
+  wb_schema_load; wb_lock_load
+  [[ -f "$WB_DERIVED_FILE" ]] || { wb_config_validate && wb_derive; }
+  case "$sub" in
+    pull)  need_root; wb_images_pull ;;
+    build) need_root; [[ "${1:-}" == --force ]] && export WB_FORCE_BUILD=1; wb_images_build ;;
+    list)  wb_images_list ;;
+    verify) wb_images_verify && wb_ok "필요한 이미지가 모두 있습니다" ;;
+    *) wb_die "images pull|build|list|verify" ;;
+  esac
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    up)       cmd_up "$@" ;;
+    down)     need_root; wb_compose stop ;;
+    restart)  need_root; wb_prepare; wb_compose up -d --no-build --pull never --force-recreate --no-deps "$@"; wb_wait_healthy 600 ;;
+    status)   cmd_status "$@" ;;
+    logs)     wb_compose logs "$@" ;;
+    doctor)
+      wb_prepare
+      local acc=0; [[ "${1:-}" == --acceptance ]] && acc=1
+      wb_doctor "$acc" ;;
+    config)   cmd_config "$@" ;;
+    admin)    cmd_admin "$@" ;;
+    grpc)     cmd_grpc "$@" ;;
+    images)   cmd_images "$@" ;;
+    compose)  wb_compose "$@" ;;
+    version)  printf 'workbase %s (versions.lock sha256 %s)\n' "$(wb_release_version)" "$(sha256sum "${WB_HOME}/versions.lock" | cut -c1-12)" ;;
+    preflight)
+      wb_schema_load; wb_lock_load; wb_config_validate; wb_derive
+      wb_preflight "$(wb_env_get "$WB_DERIVED_FILE" COMPOSE_PROFILES)" 1 ;;
+    upgrade|rollback)  wb_not_yet "$cmd" "M3" ;;
+    backup|restore)    wb_not_yet "$cmd" "M3" ;;
+    bundle|load)       wb_not_yet "$cmd" "M2(오프라인 번들)" ;;
+    products|reconfigure|secrets|uninstall|license) wb_not_yet "$cmd" "M3" ;;
+    tls)      wb_not_yet "tls ${1:-}" "M3" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 64 ;;
+  esac
+}
+
+main "$@"
