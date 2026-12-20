@@ -108,12 +108,17 @@ _wb_context_hash() {
   (cd "${WB_HOME}/images/$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
 }
 
-# 기존 이미지 재사용 여부 — 지문이 같고 강제 빌드가 아닐 때만.
-_wb_build_reusable() {
+# 이미지의 지문 라벨이 key와 같은가(강제 빌드와 무관 — 빌드 뒤 확인에도 쓴다).
+_wb_build_key_matches() {
   local ref="$1" key="$2" have
-  [[ "${WB_FORCE_BUILD:-0}" == 1 ]] && return 1
   have="$(docker image inspect -f '{{index .Config.Labels "io.workbase.build-key"}}' "$ref" 2>/dev/null)" || return 1
   [[ "$have" == "$key" ]]
+}
+
+# 빌드 전 재사용 판단 — 강제 빌드(--force)가 아니고 지문이 같을 때만.
+_wb_build_reusable() {
+  [[ "${WB_FORCE_BUILD:-0}" == 1 ]] && return 1
+  _wb_build_key_matches "$1" "$2"
 }
 
 # docker build 실행 + 라벨 확인. 인수: ref 디렉터리 지문 [--build-arg …].
@@ -125,7 +130,7 @@ _wb_docker_build() {
       "$@" "${WB_HOME}/images/${dir}" >/dev/null; then
     wb_err "이미지 빌드 실패: ${ref}"; return 1
   fi
-  _wb_build_reusable "$ref" "$key" || { wb_err "빌드한 이미지의 지문이 맞지 않습니다: ${ref}"; return 1; }
+  _wb_build_key_matches "$ref" "$key" || { wb_err "빌드한 이미지의 지문이 맞지 않습니다: ${ref}"; return 1; }
 }
 
 _wb_build_simple() {

@@ -42,23 +42,41 @@ wb_tls_install_provided() {
   wb_ok "인증서를 설치했습니다(${WB_TLS_DIR})"
 }
 
-# 예전 배치(ca.key가 tls/ 안)를 호스트 전용 디렉터리로 옮긴다.
+# 예전(0.1.0 첫 커밋) selfsigned 배치를 정리한다 — 그때는 tls/ 안에 ca.key·server.crt를 두었고,
+# 실패한 실행은 server.csr·server.ext·ca.srl을 남길 수 있었다.
+#   ca.key     → ca/로 이동(ca/에 같은 키면 사본 삭제, 다른 키면 멈춤)
+#   server.crt → fullchain.pem의 첫(리프) 인증서와 같으면 삭제(fullchain에 이미 들어 있음), 다르면 멈춤
+#   server.csr·server.ext·ca.srl → 비밀 아님·재사용 안 함, 삭제
 _wb_tls_migrate_ca() {
-  if [[ -f "${WB_TLS_DIR}/ca.key" ]]; then
+  local d="$WB_TLS_DIR" leaf_a leaf_b
+  if [[ -f "${d}/ca.key" ]]; then
     mkdir -p "$WB_CA_DIR" && chmod 700 "$WB_CA_DIR" || return 1
     if [[ -f "${WB_CA_DIR}/ca.key" ]]; then
-      # 둘 다 있으면 덮지 않는다 — 같은 키면 web 쪽 사본만 지우고, 다르면 사람이 정하게 멈춘다.
-      if cmp -s "${WB_TLS_DIR}/ca.key" "${WB_CA_DIR}/ca.key"; then
-        rm -f "${WB_TLS_DIR}/ca.key"; wb_warn "web에 붙는 디렉터리의 CA 개인키 사본을 지웠습니다(${WB_CA_DIR}에 같은 키)."
-        return 0
+      if cmp -s "${d}/ca.key" "${WB_CA_DIR}/ca.key"; then
+        rm -f "${d}/ca.key" || return 1
+        wb_warn "web에 붙는 디렉터리의 CA 개인키 사본을 지웠습니다(${WB_CA_DIR}에 같은 키)."
+      else
+        wb_err "${d}/ca.key가 ${WB_CA_DIR}/ca.key와 다릅니다 — 어느 CA를 쓸지 정해 하나를 옮기거나 지우세요(web 컨테이너에 개인키가 보입니다)."
+        return 1
       fi
-      wb_err "${WB_TLS_DIR}/ca.key가 ${WB_CA_DIR}/ca.key와 다릅니다 — 어느 CA를 쓸지 정해 하나를 옮기거나 지우세요(web 컨테이너에 개인키가 보입니다)."
+    else
+      mv -f "${d}/ca.key" "${WB_CA_DIR}/ca.key" || return 1
+      if [[ ! -f "${WB_CA_DIR}/ca.crt" && -f "${d}/ca.crt" ]]; then cp "${d}/ca.crt" "${WB_CA_DIR}/ca.crt" || return 1; fi
+      wb_warn "내부 CA 개인키를 web에 붙는 디렉터리 밖(${WB_CA_DIR})으로 옮겼습니다."
+    fi
+  fi
+  if [[ -f "${d}/server.crt" ]]; then
+    leaf_a="$(openssl x509 -in "${d}/server.crt" -noout -fingerprint -sha256 2>/dev/null)" || leaf_a=""
+    leaf_b="$(openssl x509 -in "${d}/fullchain.pem" -noout -fingerprint -sha256 2>/dev/null)" || leaf_b=""
+    if [[ -n "$leaf_a" && "$leaf_a" == "$leaf_b" ]]; then
+      rm -f "${d}/server.crt" || return 1
+      wb_dim "옛 배치의 server.crt를 정리했습니다(fullchain.pem의 리프 인증서와 같음)."
+    else
+      wb_err "${d}/server.crt가 fullchain.pem의 서버 인증서와 다릅니다 — 어느 인증서를 쓸지 정해 옮기거나 지우세요."
       return 1
     fi
-    mv -f "${WB_TLS_DIR}/ca.key" "${WB_CA_DIR}/ca.key" || return 1
-    [[ -f "${WB_CA_DIR}/ca.crt" ]] || cp "${WB_TLS_DIR}/ca.crt" "${WB_CA_DIR}/ca.crt" 2>/dev/null || true
-    wb_warn "내부 CA 개인키를 web에 붙는 디렉터리 밖(${WB_CA_DIR})으로 옮겼습니다."
   fi
+  rm -f "${d}/server.csr" "${d}/server.ext" "${d}/ca.srl" || return 1
   return 0
 }
 
